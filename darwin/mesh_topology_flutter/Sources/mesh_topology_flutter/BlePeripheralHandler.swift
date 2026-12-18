@@ -56,7 +56,9 @@ final class BlePeripheralHandler: NSObject {
         localName = name
         let tx = CBMutableCharacteristic(
             type: CBUUID(string: txId),
-            properties: [.write, .writeWithoutResponse, .indicate],
+            // Notify for speed (no acknowledgement per chunk); indicate
+            // stays for centrals from 1.0.0, which subscribe to that.
+            properties: [.write, .writeWithoutResponse, .notify, .indicate],
             value: nil,
             permissions: [.writeable]
         )
@@ -89,7 +91,7 @@ final class BlePeripheralHandler: NSObject {
     }
 
     /// Sends a frame back over an existing central connection. CoreBluetooth
-    /// resumes the same frame when its indication queue has room again.
+    /// resumes the same frame when its update queue has room again.
     func send(arguments: [String: Any], result: @escaping FlutterResult) {
         guard outgoing == nil, manager?.state == .poweredOn,
               let address = arguments["deviceId"] as? String,

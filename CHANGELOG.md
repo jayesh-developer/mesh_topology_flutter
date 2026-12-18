@@ -1,3 +1,11 @@
+## 1.0.1
+
+- Faster Bluetooth transfers: chunks are written without a per-chunk
+  acknowledgement when the peer allows it (falling back to acknowledged
+  writes for a peer that stalls), and up to 512 bytes per chunk.
+- The iOS return path offers notifications as well as indications;
+  centrals subscribe to notifications, which need no acknowledgement.
+
 ## 1.0.0
 
 First release as `mesh_topology_flutter`, a fork of `flutter_mesh_network`

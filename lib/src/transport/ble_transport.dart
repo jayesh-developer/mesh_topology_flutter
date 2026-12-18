@@ -86,6 +86,9 @@ class BleTransport implements MeshTransport {
   /// Open GATT links by address, kept between messages.
   final _links = <String, _PeerLink>{};
 
+  /// Peers whose fast (unacknowledged) writes failed: written slowly.
+  final _slowPeers = <String>{};
+
   /// Frame reassembly per writing central.
   final _readers = <String, FrameReader>{};
 
@@ -573,15 +576,26 @@ class BleTransport implements MeshTransport {
     try {
       final link = _links[address] ?? await _openLink(address, generation);
       link.lastUsed = DateTime.now();
-      final chunkSize = (link.device.mtuNow - 3).clamp(20, 244);
+      // Without a response per chunk, several chunks share one connection
+      // event: several times faster. The frame codec already rejects
+      // anything incomplete, and flutter_blue_plus waits for the radio's
+      // go-ahead before each chunk, so none is dropped.
+      final fast = link.fastWrite;
+      final chunkSize = (link.device.mtuNow - 3).clamp(20, 512);
       for (var i = 0; i < frame.length; i += chunkSize) {
         if (generation != _generation) return false;
         final end = min(i + chunkSize, frame.length);
-        await link.tx.write(Uint8List.sublistView(frame, i, end),
-            withoutResponse: false);
+        await link.tx
+            .write(Uint8List.sublistView(frame, i, end), withoutResponse: fast);
       }
       return true;
     } catch (e) {
+      // A peer that stalls on fast writes while still connected gets
+      // acknowledged ones from the next link on.
+      final failed = _links[address];
+      if (failed != null && failed.fastWrite && failed.device.isConnected) {
+        _slowPeers.add(address);
+      }
       MeshLogger.error('BLE', 'Write failed (${e.runtimeType})');
       await _closeLink(address);
       return false;
@@ -606,14 +620,21 @@ class BleTransport implements MeshTransport {
           .firstWhere((c) => c.uuid == _txGuid,
               orElse: () => throw StateError('Mesh characteristic not found'));
       if (generation != _generation) throw StateError('Transport stopped');
-      final link = _PeerLink(device: device, tx: tx);
+      final link = _PeerLink(
+        device: device,
+        tx: tx,
+        fastWrite:
+            tx.properties.writeWithoutResponse && !_slowPeers.contains(address),
+      );
       // Drop the link the instant the peer vanishes, so the next send
       // opens a fresh one instead of writing into a dead connection.
       link.watch = device.connectionState
           .where((s) => s == BluetoothConnectionState.disconnected)
           .listen((_) => _closeLink(address));
       _links[address] = link;
-      if (tx.properties.indicate) {
+      // Notifications when the peer offers them (much faster than
+      // indications, which wait for an acknowledgement per chunk).
+      if (tx.properties.notify || tx.properties.indicate) {
         link.indications = tx.onValueReceived.listen((value) {
           if (generation == _generation && _links[address] == link) {
             _onChunk('indication:$address', Uint8List.fromList(value));
@@ -803,10 +824,13 @@ class _Backoff {
 /// A GATT link held open between messages, with everything the write path
 /// would otherwise have to rediscover each time.
 class _PeerLink {
-  _PeerLink({required this.device, required this.tx});
+  _PeerLink({required this.device, required this.tx, required this.fastWrite});
 
   final BluetoothDevice device;
   final BluetoothCharacteristic tx;
+
+  /// Writes without a response per chunk.
+  final bool fastWrite;
 
   StreamSubscription<BluetoothConnectionState>? watch;
   StreamSubscription<List<int>>? indications;
