@@ -1,0 +1,35 @@
+name: mesh_topology_flutter
+description: "Offline mesh networking for Flutter: encrypted device-to-device messaging over Bluetooth LE, with store-and-forward flooding. No internet required."
+version: 1.0.1
+homepage: https://github.com/jayesh-developer/mesh_topology_flutter
+repository: https://github.com/jayesh-developer/mesh_topology_flutter
+issue_tracker: https://github.com/jayesh-developer/mesh_topology_flutter/issues
+
+environment:
+  sdk: ^3.5.0
+  flutter: '>=3.22.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_blue_plus: ^2.3.4
+  sqflite: ^2.4.1
+  path: ^1.9.1
+  cryptography: ^2.9.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  # Tests stand in for the Bluetooth stack (see test/radio_state_test.dart).
+  flutter_blue_plus_platform_interface: ^9.0.4
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.jayeshdeveloper.mesh_topology_flutter
+        pluginClass: MeshTopologyFlutterPlugin
+      ios:
+        pluginClass: MeshTopologyFlutterPlugin
+        sharedDarwinSource: true
