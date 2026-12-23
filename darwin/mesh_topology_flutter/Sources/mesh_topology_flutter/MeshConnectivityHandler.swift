@@ -27,8 +27,9 @@ final class MeshConnectivityHandler: NSObject {
 
     /// MCPeerID.displayName -> user id
     private var peerUserIds: [String: String] = [:]
-    /// user id -> MCPeerID
-    private var connectedPeers: [String: MCPeerID] = [:]
+    /// Peers the browser currently sees, by display name.
+    private var visiblePeers: [String: MCPeerID] = [:]
+    private static let retryDelay: TimeInterval = 4
 
     var logging = false
 
@@ -74,8 +75,9 @@ final class MeshConnectivityHandler: NSObject {
 
     func sendMessage(peerId: String, data: String) -> Bool {
         guard let session = session,
-              let target = connectedPeers[peerId],
-              session.connectedPeers.contains(target),
+              let target = session.connectedPeers.first(where: {
+                  userId(of: $0.displayName) == peerId
+              }),
               let payload = data.data(using: .utf8) else { return false }
         do {
             try session.send(payload, toPeers: [target], with: .reliable)
@@ -101,7 +103,7 @@ final class MeshConnectivityHandler: NSObject {
     func getPeers() -> [[String: String]] {
         guard let session = session else { return [] }
         return session.connectedPeers.map { peer in
-            ["id": peerUserIds[peer.displayName] ?? peer.displayName]
+            ["id": userId(of: peer.displayName)]
         }
     }
 
@@ -122,11 +124,26 @@ final class MeshConnectivityHandler: NSObject {
         session = nil
         // peerID is kept: recreating it on every start makes peers see a new
         // device each time and triggers reconnect churn.
-        connectedPeers.removeAll()
+        visiblePeers.removeAll()
         peerUserIds.removeAll()
     }
 
     // MARK: - Helpers
+
+    private func userId(of displayName: String) -> String {
+        peerUserIds[displayName] ?? String(displayName.dropFirst(Self.peerPrefix.count))
+    }
+
+    /// Both sides browse and advertise; if both invited, sessions would flap.
+    /// The peer with the smaller name invites, and keeps trying while the
+    /// other is in sight: a dropped link is not reported as found again.
+    private func connect(to displayName: String) {
+        guard let session = session, let browser = browser,
+              let peer = visiblePeers[displayName],
+              !session.connectedPeers.contains(peer),
+              (peerID?.displayName ?? "") < displayName else { return }
+        browser.invitePeer(peer, to: session, withContext: nil, timeout: 10)
+    }
 
     private func ensureSession() -> MCSession {
         if let session = session { return session }
@@ -203,15 +220,11 @@ extension MeshConnectivityHandler: MCNearbyServiceBrowserDelegate {
         let displayName = peerID.displayName
         let peerUserId = info?["userId"] ?? displayName
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let session = self.session,
+            guard let self = self, self.session != nil,
                   displayName.hasPrefix(Self.peerPrefix), !peerUserId.isEmpty else { return }
             self.peerUserIds[displayName] = peerUserId
-            self.connectedPeers[peerUserId] = peerID
-            // Both sides browse and advertise; if both invited, sessions would
-            // flap. The peer with the smaller name invites.
-            if (self.peerID?.displayName ?? "") < displayName {
-                browser.invitePeer(peerID, to: session, withContext: nil, timeout: 10)
-            }
+            self.visiblePeers[displayName] = peerID
+            self.connect(to: displayName)
             self.invokeFlutter("onPeerDiscovered", arguments: ["id": peerUserId])
         }
     }
@@ -219,11 +232,7 @@ extension MeshConnectivityHandler: MCNearbyServiceBrowserDelegate {
     func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
         let displayName = peerID.displayName
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if let uid = self.peerUserIds[displayName] {
-                self.connectedPeers.removeValue(forKey: uid)
-            }
-            self.peerUserIds.removeValue(forKey: displayName)
+            self?.visiblePeers.removeValue(forKey: displayName)
         }
     }
 
@@ -239,11 +248,20 @@ extension MeshConnectivityHandler: MCNearbyServiceBrowserDelegate {
 extension MeshConnectivityHandler: MCSessionDelegate {
 
     func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
-        guard state == .notConnected else { return }
         let displayName = peerID.displayName
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let uid = self.peerUserIds[displayName] else { return }
-            self.connectedPeers.removeValue(forKey: uid)
+            guard let self = self, session === self.session else { return }
+            switch state {
+            case .connected:
+                // Only now can waiting messages go out.
+                self.invokeFlutter("onPeerDiscovered", arguments: ["id": self.userId(of: displayName)])
+            case .notConnected:
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.retryDelay) { [weak self] in
+                    self?.connect(to: displayName)
+                }
+            default:
+                break
+            }
         }
     }
 

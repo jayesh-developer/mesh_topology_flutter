@@ -47,6 +47,7 @@ android {
 
     defaultConfig {
         minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     testOptions {
@@ -67,6 +68,8 @@ android {
 }
 
 dependencies {
+    // Added by apps that enable MeshConfig.nearbyConnections.
+    compileOnly("com.google.android.gms:play-services-nearby:19.5.1")
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testImplementation("org.mockito:mockito-core:5.0.0")
 }

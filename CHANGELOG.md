@@ -5,6 +5,13 @@
   internet. Same sealing, routing and store-and-forward as Bluetooth.
 - `WifiHotspot` opens a hotspot without internet, or joins one (Android).
 - `MeshNetwork.lanPeerCount` and `MeshNetwork.refreshLan`.
+- `MeshNetwork.limitLan` keeps the Wi-Fi transport on chosen networks, such
+  as a hotspot.
+- `MeshConfig.nearbyConnections`: `TransportType.nearby` on Android over Google
+  Nearby Connections (the app adds `play-services-nearby`).
+- `WifiHotspot.join` works on iOS with the Hotspot Configuration entitlement.
+- `MeshNetwork.isWaiting` tells whether a message still has no route.
+- iOS: dropped `TransportType.nearby` links reconnect by themselves.
 
 ## 1.0.1
 

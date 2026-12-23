@@ -7,9 +7,10 @@ import '../application/mesh_chat_session.dart';
 import '../application/message_receipts.dart';
 import '../application/wifi_link.dart';
 import 'chat_detail_page.dart';
+import 'connection_page.dart';
 import 'name_setup_page.dart';
-import 'wifi_link_page.dart';
 import 'widgets/chat_avatar.dart';
+import 'widgets/hotspot_invite_banner.dart';
 import 'widgets/mesh_peers_sheet.dart';
 import 'widgets/message_bubble.dart';
 
@@ -105,9 +106,14 @@ class _MeshChatPageState extends State<MeshChatPage>
     if (mounted) _session.exitConversation();
   }
 
-  Future<void> _openWifi() => Navigator.of(context).push(
-    MaterialPageRoute<void>(builder: (_) => WifiLinkPage(session: _session)),
-  );
+  Future<void> _openConnection() async {
+    final peerId = await Navigator.of(context).push(
+      MaterialPageRoute<String>(
+        builder: (_) => ConnectionPage(session: _session),
+      ),
+    );
+    if (mounted && peerId != null) await _openConversation(peerId);
+  }
 
   Future<void> _openMeshPeers() async {
     final peerId = await _showPeersSheet();
@@ -238,17 +244,13 @@ class _MeshChatPageState extends State<MeshChatPage>
                         ),
                       ),
                       IconButton(
-                        tooltip: 'Wi-Fi & hotspot',
-                        onPressed: _openWifi,
+                        tooltip: 'Connection',
+                        onPressed: _openConnection,
                         icon: Badge(
                           isLabelVisible:
                               _session.wifi.state == WifiLinkState.idle &&
                               _session.wifi.invites.isNotEmpty,
-                          child: Icon(
-                            _session.hasWifi
-                                ? Icons.wifi
-                                : Icons.wifi_tethering,
-                          ),
+                          child: const Icon(Icons.wifi_tethering),
                         ),
                       ),
                       IconButton(
@@ -276,43 +278,12 @@ class _MeshChatPageState extends State<MeshChatPage>
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-                  child: Material(
-                    color: colors.surfaceContainer,
-                    borderRadius: BorderRadius.circular(16),
-                    clipBehavior: Clip.antiAlias,
-                    child: ListTile(
-                      dense: true,
-                      leading: Icon(
-                        _session.hasWifi && !_session.hasBluetooth
-                            ? Icons.wifi
-                            : _session.hasActiveTransport
-                            ? Icons.bluetooth_connected
-                            : Icons.bluetooth,
-                        color: _session.hasActiveTransport
-                            ? colors.primary
-                            : colors.onSurfaceVariant,
-                      ),
-                      title: Text(_session.connectionStatus),
-                      subtitle: _session.hasActiveTransport
-                          ? Text(
-                              bg.supported && bg.isFullyEnabled
-                                  ? '${_session.meshPeerCount} in mesh · Background active'
-                                  : '${_session.meshPeerCount} in mesh',
-                            )
-                          : null,
-                      trailing:
-                          _session.hasActiveTransport ||
-                              _session.permissionDenied
-                          ? const Icon(Icons.chevron_right)
-                          : null,
-                      onTap: _session.permissionDenied
-                          ? _session.retryPermission
-                          : _session.hasActiveTransport
-                          ? _openMeshPeers
-                          : null,
-                    ),
+                  child: ConnectionStatusCard(
+                    session: _session,
+                    onTap: _openConnection,
                   ),
                 ),
+                HotspotInviteBanner(session: _session),
                 if (showBackgroundBanner)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -348,7 +319,8 @@ class _MeshChatPageState extends State<MeshChatPage>
                 Expanded(
                   child: ListView.builder(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-                    itemCount: 2 + (directChats.isEmpty ? 1 : directChats.length),
+                    itemCount:
+                        2 + (directChats.isEmpty ? 1 : directChats.length),
                     itemBuilder: (context, index) {
                       if (index == 0) {
                         return _NearbyChatTile(
@@ -584,7 +556,9 @@ class _DirectChatTile extends StatelessWidget {
               child: Text(
                 msg != null
                     ? msg.payload
-                    : (chat.isOnline ? 'In mesh · Tap to chat' : 'Previously seen'),
+                    : (chat.isOnline
+                          ? 'In mesh · Tap to chat'
+                          : 'Previously seen'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),

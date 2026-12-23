@@ -280,6 +280,17 @@ class MeshNetwork {
     refreshLan();
   }
 
+  /// Limits [TransportType.lan] to the networks of [addresses]: none when
+  /// empty, every Wi-Fi network when `null` (the default).
+  Future<void> limitLan(Set<String>? addresses) async =>
+      _lan?.limitTo(addresses);
+
+  /// This device's addresses on Wi-Fi networks and hotspots.
+  static Future<Set<String>> localAddresses() => LanTransport.localAddresses();
+
+  /// Whether two addresses belong to the same hotspot-sized network.
+  static bool sameNetwork(String a, String b) => LanTransport.sameNetwork(a, b);
+
   /// Reopens the Wi-Fi sockets and looks for peers there.
   void refreshLan() {
     if (_running) unawaited(_lan?.refresh(rebind: true));

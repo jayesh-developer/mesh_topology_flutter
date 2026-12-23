@@ -19,6 +19,7 @@ import io.flutter.plugin.common.PluginRegistry
  *     fine location below).
  *   - `flutter_mesh_network/nearby` → [WifiAwareHandler], created on first
  *     use so apps that do not enable the nearby transport pay nothing.
+ *     When Dart asks for it, [NearbyConnectionsHandler] answers instead.
  *   - `flutter_mesh_network/hotspot` → [HotspotHandler], also on first use.
  */
 class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
@@ -38,6 +39,7 @@ class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
     private var ble: BlePeripheralHandler? = null
     private var wifiAware: WifiAwareHandler? = null
     private var hotspot: HotspotHandler? = null
+    private var connections: NearbyConnectionsHandler? = null
 
     private var pendingPermissions: MethodChannel.Result? = null
 
@@ -53,7 +55,7 @@ class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
         }
 
         nearbyChannel = MethodChannel(binding.binaryMessenger, "flutter_mesh_network/nearby").also {
-            it.setMethodCallHandler { call, result -> nearby(it).onMethodCall(call, result) }
+            it.setMethodCallHandler { call, result -> onNearbyCall(appContext, it, call, result) }
         }
 
         hotspotChannel = MethodChannel(binding.binaryMessenger, "flutter_mesh_network/hotspot").also {
@@ -69,6 +71,31 @@ class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
             requestPermissions(call.argument<Boolean>("nearby") == true, result)
         }
         else handler.onMethodCall(call, result)
+    }
+
+    private fun onNearbyCall(
+        appContext: Context,
+        channel: MethodChannel,
+        call: MethodCall,
+        result: MethodChannel.Result,
+    ) {
+        if (call.method == "isAvailable") {
+            val wanted = call.argument<Boolean>("connections") == true
+            if (!wanted) {
+                connections?.dispose()
+                connections = null
+            } else if (connections == null) {
+                try {
+                    connections = NearbyConnectionsHandler(appContext, channel)
+                } catch (_: NoClassDefFoundError) {
+                    result.success(false) // the app does not ship play-services-nearby
+                    return
+                }
+            }
+        }
+        val handler = connections
+        if (handler != null) handler.onMethodCall(call, result)
+        else nearby(channel).onMethodCall(call, result)
     }
 
     private fun nearby(channel: MethodChannel): WifiAwareHandler =
@@ -91,6 +118,8 @@ class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
         wifiAware = null
         hotspot?.dispose()
         hotspot = null
+        connections?.dispose()
+        connections = null
         pendingPermissions?.success(false)
         pendingPermissions = null
         context = null
@@ -115,6 +144,10 @@ class MeshTopologyFlutterPlugin : FlutterPlugin, ActivityAware,
             val p = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                 Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
             if (p !in list) list.add(p)
+            // Android 12+ ignores a request for fine location alone.
+            if (p == Manifest.permission.ACCESS_FINE_LOCATION && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                list.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
         }
         return list
     }

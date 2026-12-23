@@ -29,12 +29,12 @@ class HotspotCredentials {
   int get hashCode => Object.hash(ssid, password);
 }
 
-/// What the device can do; everything is `false` on iOS, where apps cannot
-/// open a hotspot (the user turns on Personal Hotspot in Settings).
+/// What the device can do. On iOS apps cannot open a hotspot (the user turns
+/// on Personal Hotspot in Settings), only join one.
 typedef HotspotSupport = ({bool canHost, bool canJoin});
 
 /// Thrown when a hotspot could not be opened or joined. [code] is one of
-/// `permission`, `tethering`, `unavailable`, `unsupported`,
+/// `permission`, `declined`, `tethering`, `unavailable`, `unsupported`,
 /// `busy` or `failed`.
 class HotspotException implements Exception {
   const HotspotException(this.code);
@@ -46,7 +46,8 @@ class HotspotException implements Exception {
 }
 
 /// Opens a hotspot without internet, or joins one, so that phones with no
-/// shared router can use `TransportType.lan`. Android only.
+/// shared router can use `TransportType.lan`. iOS can only join, and
+/// needs the Hotspot Configuration entitlement for it.
 class WifiHotspot {
   WifiHotspot() {
     _channel.setMethodCallHandler((call) async {
@@ -101,7 +102,8 @@ class WifiHotspot {
 
   Future<void> stopHosting() => _call<void>('stopHosting');
 
-  /// Joins a hotspot; Android asks the user to confirm.
+  /// Joins a hotspot; the system asks the user to confirm. iOS may report
+  /// success before the link is up, or when it never comes up.
   Future<void> join(HotspotCredentials c) =>
       _call<void>('join', {'ssid': c.ssid, 'password': c.password});
 

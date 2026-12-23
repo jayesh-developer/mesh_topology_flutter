@@ -1,13 +1,15 @@
 import Flutter
 import UIKit
 
-/// Plugin entry point. Two channels:
+/// Plugin entry point. Three channels:
 /// - `flutter_mesh_network/ble`    → BlePeripheralHandler (CoreBluetooth)
 /// - `flutter_mesh_network/nearby` → MeshConnectivityHandler (MultipeerConnectivity)
+/// - `flutter_mesh_network/hotspot` → HotspotHandler (join only)
 public class MeshTopologyFlutterPlugin: NSObject, FlutterPlugin {
 
     private let ble = BlePeripheralHandler()
     private let mesh = MeshConnectivityHandler()
+    private let hotspot = HotspotHandler()
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         let instance = MeshTopologyFlutterPlugin()
@@ -32,6 +34,15 @@ public class MeshTopologyFlutterPlugin: NSObject, FlutterPlugin {
             instance.handleNearby(call, result: result)
         }
 
+        let hotspotChannel = FlutterMethodChannel(
+            name: "flutter_mesh_network/hotspot",
+            binaryMessenger: registrar.messenger()
+        )
+        hotspotChannel.setMethodCallHandler { [weak instance] call, result in
+            guard let instance else { return result(FlutterMethodNotImplemented) }
+            instance.hotspot.handle(call, result: result)
+        }
+
         // Keeps the instance alive for the registrar's lifetime. (The previous
         // addMethodCallDelegate call replaced the nearby channel's handler
         // with a stub, so the nearby transport never answered on iOS.)
@@ -41,6 +52,7 @@ public class MeshTopologyFlutterPlugin: NSObject, FlutterPlugin {
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
         ble.stop()
         mesh.stop()
+        hotspot.leave()
     }
 
     // MARK: - BLE

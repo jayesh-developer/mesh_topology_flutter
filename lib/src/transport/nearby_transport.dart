@@ -11,7 +11,8 @@ import '../protocol/codec.dart';
 import '../protocol/frame.dart';
 import 'transport.dart';
 
-/// Wi-Fi Aware (Android) / MultipeerConnectivity (iOS) transport.
+/// Wi-Fi Aware or Google Nearby Connections (Android, see
+/// [MeshConfig.nearbyConnections]) / MultipeerConnectivity (iOS) transport.
 ///
 /// Only links devices of the same platform; opt in through
 /// [MeshConfig.transports]. Frames travel base64-encoded over the native
@@ -75,7 +76,10 @@ class NearbyTransport implements MeshTransport {
   }) async {
     try {
       if (await _channel.invokeMethod<bool>(
-              'isAvailable', {'logging': MeshLogger.enabled}) !=
+              'isAvailable', {
+            'logging': MeshLogger.enabled,
+            'connections': _config.nearbyConnections,
+          }) !=
           true) {
         MeshLogger.nearby('Nearby not available');
         return false;

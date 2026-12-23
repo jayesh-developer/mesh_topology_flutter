@@ -3,6 +3,7 @@ import 'package:mesh_topology_flutter/mesh_topology_flutter.dart';
 
 import '../../application/mesh_distances.dart';
 import 'chat_avatar.dart';
+import 'connection_label.dart';
 
 class MeshPeersSheet extends StatefulWidget {
   const MeshPeersSheet({
@@ -80,7 +81,7 @@ class _MeshPeersSheetState extends State<MeshPeersSheet> {
                             leading: ChatAvatar(name: peer.node.name),
                             title: Text(peer.node.name),
                             subtitle: Text(
-                              _status(
+                              connectionLabel(
                                 peer.relayCount,
                                 peer.rssi,
                                 peer.node.connectionType,
@@ -180,18 +181,5 @@ class _MeshPeersSheetState extends State<MeshPeersSheet> {
         ? '${meters.round()} m'
         : '${(meters / 1000).toStringAsFixed(2)} km';
     return 'About $amount · location accuracy ~${distance.accuracy.round()} m';
-  }
-
-  String _status(int? relays, int? rssi, TransportType? via) {
-    if (relays == null) return 'Recently seen';
-    if (relays > 0) return relays == 1 ? 'Via 1 relay' : 'Via $relays relays';
-    if (via == TransportType.lan) return 'Direct Wi-Fi';
-    if (rssi == null) return 'Direct Bluetooth';
-    final strength = rssi >= -60
-        ? 'Strong'
-        : rssi >= -78
-        ? 'Moderate'
-        : 'Weak';
-    return 'Direct Bluetooth · $strength signal ($rssi dBm)';
   }
 }

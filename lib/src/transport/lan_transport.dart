@@ -99,6 +99,23 @@ class LanTransport implements MeshTransport {
   /// Bumped by [stop] so work started before it gives up at its next await.
   int _generation = 0;
 
+  /// Addresses whose networks may be used; `null` means every Wi-Fi network.
+  Set<String>? _allowed;
+
+  /// Limits the link to the networks of [addresses] (none when empty), so an
+  /// app can use a hotspot without probing the office Wi-Fi next to it.
+  Future<void> limitTo(Set<String>? addresses) {
+    if (setEquals(addresses, _allowed)) return Future.value();
+    _allowed = addresses;
+    return refresh(rebind: true);
+  }
+
+  /// Whether two addresses are on the same /24.
+  static bool sameNetwork(String a, String b) {
+    final end = a.lastIndexOf('.');
+    return end > 0 && b.startsWith(a.substring(0, end + 1));
+  }
+
   /// Peers on this Wi-Fi network right now.
   int get peerCount => _peers.length;
 
@@ -159,9 +176,14 @@ class LanTransport implements MeshTransport {
 
   Future<void> _refreshOnce(bool rebind) async {
     final generation = _generation;
-    final addresses =
-        probeTargets == null ? await _findLocalAddresses() : {_bindAddress.address};
+    final found =
+        probeTargets == null ? await localAddresses() : {_bindAddress.address};
     if (generation != _generation) return;
+    final allowed = _allowed;
+    final addresses = {
+      for (final a in found)
+        if (allowed == null || allowed.any((b) => sameNetwork(b, a))) a,
+    };
     if (rebind || !setEquals(addresses, _localAddresses)) {
       _closeSockets();
       _localAddresses = addresses;
@@ -219,7 +241,8 @@ class LanTransport implements MeshTransport {
   // Discovery
   // ---------------------------------------------------------------------------
 
-  static Future<Set<String>> _findLocalAddresses() async => {
+  /// This device's addresses on Wi-Fi networks and hotspots.
+  static Future<Set<String>> localAddresses() async => {
         for (final i
             in await NetworkInterface.list(type: InternetAddressType.IPv4))
           if (isLocalLink(i.name))

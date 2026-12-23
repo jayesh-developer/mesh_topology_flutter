@@ -22,7 +22,7 @@ class DeliveryStatusIndicator extends StatelessWidget {
     final (icon, label, color) = switch (status) {
       MessageDeliveryStatus.sending => (
         Icons.schedule_rounded,
-        'Sending',
+        'Waiting',
         colors.onSurfaceVariant,
       ),
       MessageDeliveryStatus.sent => (

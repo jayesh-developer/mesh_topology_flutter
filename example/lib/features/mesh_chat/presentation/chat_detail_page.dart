@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../application/mesh_chat_session.dart';
 import 'widgets/chat_avatar.dart';
+import 'widgets/hotspot_invite_banner.dart';
 import 'widgets/message_bubble.dart';
 
 class ChatDetailPage extends StatefulWidget {
@@ -142,7 +143,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                               icon: const Icon(Icons.arrow_back),
                             ),
                             ChatAvatar(
-                              icon: peerId == null ? Icons.groups_outlined : null,
+                              icon: peerId == null
+                                  ? Icons.groups_outlined
+                                  : null,
                               name: peerId == null ? null : title,
                               radius: 20,
                             ),
@@ -197,6 +200,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       );
                     },
                   ),
+                  HotspotInviteBanner(session: session),
                   if (peerId != null)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(18, 0, 18, 6),
@@ -211,7 +215,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     child: ListenableBuilder(
                       listenable: session,
                       builder: (context, _) {
-                        final messages = session.conversationMessagesFor(peerId);
+                        final messages = session.conversationMessagesFor(
+                          peerId,
+                        );
                         final title = peerId == null
                             ? 'Nearby Chat'
                             : session.peerName(peerId) ?? 'Peer';

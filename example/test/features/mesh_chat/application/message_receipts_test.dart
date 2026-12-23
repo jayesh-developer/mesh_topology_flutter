@@ -44,44 +44,73 @@ void main() {
     expect(MessageReceipts.decode('not json'), isNull);
     expect(MessageReceipts.decode('{"kind":"other"}'), isNull);
     expect(
-      MessageReceipts.decode('{"kind":"mesh.chat.ack.v1","status":"sent","ids":["a"]}'),
+      MessageReceipts.decode(
+        '{"kind":"mesh.chat.ack.v1","status":"sent","ids":["a"]}',
+      ),
       isNull,
     );
     expect(
-      MessageReceipts.decode('{"kind":"mesh.chat.ack.v1","status":"delivered","ids":[]}'),
+      MessageReceipts.decode(
+        '{"kind":"mesh.chat.ack.v1","status":"delivered","ids":[]}',
+      ),
       isNull,
     );
     expect(
-      MessageReceipts.decode('{"kind":"mesh.chat.ack.v1","status":"read","ids":[123]}'),
+      MessageReceipts.decode(
+        '{"kind":"mesh.chat.ack.v1","status":"read","ids":[123]}',
+      ),
       isNull,
     );
   });
 
-  test('canAck validates direct vs broadcast senders and prevents self-ack', () {
-    final direct = textMessage(id: 'd1', senderId: 'alice', targetId: 'bob');
-    expect(
-      MessageReceipts.canAck(direct, localUserId: 'alice', ackSenderId: 'bob'),
-      isTrue,
-    );
-    expect(
-      MessageReceipts.canAck(direct, localUserId: 'alice', ackSenderId: 'mallory'),
-      isFalse,
-    );
-    expect(
-      MessageReceipts.canAck(direct, localUserId: 'alice', ackSenderId: 'alice'),
-      isFalse,
-    );
+  test(
+    'canAck validates direct vs broadcast senders and prevents self-ack',
+    () {
+      final direct = textMessage(id: 'd1', senderId: 'alice', targetId: 'bob');
+      expect(
+        MessageReceipts.canAck(
+          direct,
+          localUserId: 'alice',
+          ackSenderId: 'bob',
+        ),
+        isTrue,
+      );
+      expect(
+        MessageReceipts.canAck(
+          direct,
+          localUserId: 'alice',
+          ackSenderId: 'mallory',
+        ),
+        isFalse,
+      );
+      expect(
+        MessageReceipts.canAck(
+          direct,
+          localUserId: 'alice',
+          ackSenderId: 'alice',
+        ),
+        isFalse,
+      );
 
-    final nearby = textMessage(id: 'n1', senderId: 'alice');
-    expect(
-      MessageReceipts.canAck(nearby, localUserId: 'alice', ackSenderId: 'bob'),
-      isTrue,
-    );
-    expect(
-      MessageReceipts.canAck(nearby, localUserId: 'alice', ackSenderId: 'charlie'),
-      isTrue,
-    );
-  });
+      final nearby = textMessage(id: 'n1', senderId: 'alice');
+      expect(
+        MessageReceipts.canAck(
+          nearby,
+          localUserId: 'alice',
+          ackSenderId: 'bob',
+        ),
+        isTrue,
+      );
+      expect(
+        MessageReceipts.canAck(
+          nearby,
+          localUserId: 'alice',
+          ackSenderId: 'charlie',
+        ),
+        isTrue,
+      );
+    },
+  );
 
   test('merge upgrades monotonically and never downgrades', () {
     expect(

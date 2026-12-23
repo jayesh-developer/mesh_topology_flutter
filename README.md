@@ -297,6 +297,18 @@ mesh.onMessage.where((m) => m.type == MessageType.command).listen((m) {
 in it (`{"text": "...", "clientId": "...", "roomId": ...}`) and parse on
 receive.
 
+### Google Nearby Connections on Android
+
+`TransportType.nearby` uses Wi-Fi Aware on Android by default. With
+`nearbyConnections: true` in `MeshConfig` it uses Google Nearby Connections,
+which most phones with Google Play services support. Add the library to the app:
+
+```kotlin
+dependencies { implementation("com.google.android.gms:play-services-nearby:19.5.1") }
+```
+
+It links Android phones only; use BLE or a hotspot between Android and iOS.
+
 ### Chat over Wi-Fi or a hotspot
 
 ```dart
@@ -312,9 +324,10 @@ final credentials = await hotspot.host(); // show credentials.qrData as a QR cod
 ```
 
 Phones on the same network find each other by themselves. Joining with
-`hotspot.join(credentials)` needs Android 10+. iOS lets no app open a
-hotspot: the user turns on Personal Hotspot, or joins by scanning the QR
-code with the Camera app. Discovery covers the local /24 (254 addresses),
+`hotspot.join(credentials)` needs Android 10+, or on iOS the Hotspot
+Configuration capability (`com.apple.developer.networking.HotspotConfiguration`);
+without it the user scans the QR code with the Camera app. iOS lets no app
+open a hotspot: the user turns on Personal Hotspot. Discovery covers the local /24 (254 addresses),
 and some public Wi-Fi networks block phone-to-phone traffic.
 
 ### Resume after the app comes back

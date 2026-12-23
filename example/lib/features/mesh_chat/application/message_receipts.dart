@@ -54,9 +54,7 @@ class MessageReceipts {
     };
     if (status == null) return null;
     final rawIds = decoded['ids'];
-    if (rawIds is! List ||
-        rawIds.isEmpty ||
-        rawIds.length > maxIdsPerPacket) {
+    if (rawIds is! List || rawIds.isEmpty || rawIds.length > maxIdsPerPacket) {
       return null;
     }
     final ids = <String>[];

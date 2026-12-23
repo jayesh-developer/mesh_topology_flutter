@@ -38,6 +38,8 @@ class DirectChatSummary {
   final int? rssi;
 }
 
+enum ConnectionProblem { permission, bluetoothOff }
+
 /// Owns the local profile, mesh connection, receipts, and conversation data.
 class MeshChatSession extends ChangeNotifier {
   MeshChatSession({
@@ -50,14 +52,23 @@ class MeshChatSession extends ChangeNotifier {
   }) : _profiles = profiles ?? ChatProfileStore(),
        _archive = archive ?? ChatArchive(),
        _background = background ?? BackgroundMeshService(),
-       _requestPermissions =
-           requestPermissions ?? MeshNetwork.requestPermissions,
+       _requestPermissions = requestPermissions ?? _askPermissions,
        _mesh =
            mesh ??
            MeshNetwork(
              config: MeshConfig(
                serviceName: 'mesh-demo',
-               transports: const {TransportType.ble, TransportType.lan},
+               transports: {
+                 TransportType.ble,
+                 TransportType.lan,
+                 // Direct links between devices of the same platform, with
+                 // nothing to set up.
+                 TransportType.nearby,
+               },
+               nearbyConnections: true,
+               // Indoors a hop is often only 20-30 m: allow enough of them
+               // to cross a large office.
+               maxHops: 20,
                networkKey: _demoKey,
                bleContinuousDiscovery: true,
                commandTtl: const Duration(hours: 6),
@@ -69,7 +80,9 @@ class MeshChatSession extends ChangeNotifier {
       ..add(_mesh.onMessage.listen(_receive))
       ..add(
         _mesh.onNeighborDiscovered.listen((_) {
-          if (!_disposed) unawaited(_announce(repeatIfBusy: true));
+          if (_disposed) return;
+          notifyListeners();
+          unawaited(_announce(repeatIfBusy: true));
         }),
       )
       ..add(
@@ -100,6 +113,11 @@ class MeshChatSession extends ChangeNotifier {
 
   // Public demo key shared by all installs. Use an out-of-band team key in
   // an app that carries sensitive messages.
+  /// Bluetooth alone is enough to run; the rest only adds faster links.
+  static Future<bool> _askPermissions() async =>
+      await MeshNetwork.requestPermissions(nearby: true) ||
+      await MeshNetwork.requestPermissions();
+
   static final _demoKey = List<int>.generate(32, (i) => i * 37 % 256);
 
   final MeshNetwork _mesh;
@@ -159,8 +177,6 @@ class MeshChatSession extends ChangeNotifier {
 
   bool get isRunning => _mesh.isRunning;
   bool get hasActiveTransport => _mesh.activeTransports.isNotEmpty;
-  bool get hasWifi => _mesh.activeTransports.contains(TransportType.lan);
-  bool get hasBluetooth => _mesh.activeTransports.contains(TransportType.ble);
   int get wifiPeerCount => _mesh.lanPeerCount;
   int get meshPeerCount => _mesh.meshPeerCount;
 
@@ -180,8 +196,37 @@ class MeshChatSession extends ChangeNotifier {
   int unreadCountFor(String? peer) => _unreadCounts[peer] ?? 0;
   String? peerName(String? peer) => _peers[peer];
 
-  MessageDeliveryStatus statusOf(String messageId) =>
-      _statuses[messageId] ?? MessageDeliveryStatus.sent;
+  MessageDeliveryStatus statusOf(String messageId) {
+    final status = _statuses[messageId] ?? MessageDeliveryStatus.sent;
+    // A direct message nobody could take to its recipient yet.
+    return status == MessageDeliveryStatus.sent &&
+            _messages[messageId]?.targetId != null &&
+            _mesh.isWaiting(messageId)
+        ? MessageDeliveryStatus.sending
+        : status;
+  }
+
+  /// The one thing the user must fix before devices can connect, if any.
+  ConnectionProblem? get connectionProblem {
+    if (_permissionDenied) return ConnectionProblem.permission;
+    return switch (_radio) {
+      RadioState.off => ConnectionProblem.bluetoothOff,
+      RadioState.unauthorized => ConnectionProblem.permission,
+      _ => null,
+    };
+  }
+
+  /// Android can turn Bluetooth on from here; iOS leaves it to the user.
+  bool get canFixConnection =>
+      _permissionDenied || defaultTargetPlatform == TargetPlatform.android;
+
+  void fixConnection() {
+    if (_permissionDenied) {
+      retryPermission();
+    } else {
+      unawaited(MeshNetwork.requestBluetoothOn());
+    }
+  }
 
   MeshMessage? get lastNearbyMessage =>
       _nearbyMessages.isEmpty ? null : _nearbyMessages.first;
@@ -485,10 +530,7 @@ class MeshChatSession extends ChangeNotifier {
           final mine = message.senderId == _userId;
           final conversationKey = message.isBroadcast ? null : message.senderId;
           if (mine) {
-            _statuses.putIfAbsent(
-              message.id,
-              () => MessageDeliveryStatus.sent,
-            );
+            _statuses.putIfAbsent(message.id, () => MessageDeliveryStatus.sent);
             notifyListeners();
             unawaited(_saveHistory([message]));
           } else if (_isConversationVisible(message)) {
@@ -841,18 +883,22 @@ class MeshChatSession extends ChangeNotifier {
   }
 
   String get connectionStatus {
-    if (_busy) return 'Updating connection…';
-    if (_permissionDenied) return 'Allow Bluetooth to connect automatically';
-    if (!_mesh.isRunning && _radio == null) return 'Getting Bluetooth ready…';
-    if (hasBluetooth) {
-      return hasWifi ? 'Bluetooth and Wi-Fi active' : 'Bluetooth active';
+    if (_busy) return 'Starting…';
+    final count = meshPeerCount;
+    if (count > 0) {
+      return count == 1
+          ? 'Connected to 1 device'
+          : 'Connected to $count devices';
     }
-    if (hasWifi) return 'Wi-Fi active';
-    return switch (_radio) {
-      RadioState.off => 'Turn on Bluetooth to sync',
-      RadioState.unauthorized => 'Allow Bluetooth in Settings to sync',
-      RadioState.unavailable => 'Bluetooth unavailable',
-      _ => 'Getting Bluetooth ready…',
+    return switch (connectionProblem) {
+      ConnectionProblem.permission => 'Allow Bluetooth to connect',
+      ConnectionProblem.bluetoothOff => 'Bluetooth is off',
+      null =>
+        hasActiveTransport
+            ? 'Looking for nearby devices…'
+            : _radio == RadioState.unavailable
+            ? 'Bluetooth unavailable'
+            : 'Starting…',
     };
   }
 

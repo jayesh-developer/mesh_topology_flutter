@@ -38,6 +38,12 @@ class MeshConfig {
   /// across platforms.
   final Set<TransportType> transports;
 
+  /// Runs [TransportType.nearby] on Android over Google Nearby Connections
+  /// instead of Wi-Fi Aware, which few phones have. The app must add
+  /// `com.google.android.gms:play-services-nearby`, and the phone needs
+  /// Google Play services.
+  final bool nearbyConnections;
+
   /// GATT service UUID used for mesh communication. Only devices using
   /// the same UUID see each other.
   final String bleServiceUuid;
@@ -137,6 +143,7 @@ class MeshConfig {
   const MeshConfig({
     this.serviceName = 'mesh-net',
     this.transports = const {TransportType.ble},
+    this.nearbyConnections = false,
     this.bleServiceUuid = '6e400001-b5a3-f393-e0a9-e50e24dcca9e',
     this.bleTxCharUuid = '6e400002-b5a3-f393-e0a9-e50e24dcca9e',
     this.bleContinuousDiscovery = false,
@@ -172,6 +179,7 @@ class MeshConfig {
   MeshConfig copyWith({
     String? serviceName,
     Set<TransportType>? transports,
+    bool? nearbyConnections,
     String? bleServiceUuid,
     String? bleTxCharUuid,
     bool? bleContinuousDiscovery,
@@ -193,6 +201,7 @@ class MeshConfig {
     return MeshConfig(
       serviceName: serviceName ?? this.serviceName,
       transports: transports ?? this.transports,
+      nearbyConnections: nearbyConnections ?? this.nearbyConnections,
       bleServiceUuid: bleServiceUuid ?? this.bleServiceUuid,
       bleTxCharUuid: bleTxCharUuid ?? this.bleTxCharUuid,
       bleContinuousDiscovery: bleContinuousDiscovery ?? this.bleContinuousDiscovery,

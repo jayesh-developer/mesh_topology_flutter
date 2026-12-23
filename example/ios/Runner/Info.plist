@@ -29,7 +29,12 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Share your location with nearby mesh members when you choose to measure distances.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Chat with people on the same Wi-Fi or hotspot without internet.</string>
+	<string>Connect directly to nearby devices without internet.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_mesh-demo._tcp</string>
+		<string>_mesh-demo._udp</string>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Discover nearby devices and exchange messages without internet.</string>
 	<key>UIBackgroundModes</key>

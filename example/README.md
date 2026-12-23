@@ -14,15 +14,18 @@ flutter run
 5. Quit and reopen an app to verify that it keeps its peer ID and restores saved conversations from local storage.
 6. Open Mesh Chat on a fresh device near a participant. It requests missing messages from the participant’s latest 100 Mesh Chat entries. One-to-one history stays on the participating devices.
 
-## Chat over Wi-Fi or a hotspot
+## Connecting devices
 
-Phones on the same Wi-Fi connect automatically. With no router around:
+Devices in Bluetooth range connect automatically. Android phones also link
+through Google Nearby Connections, and Apple devices directly over Wi-Fi. No internet or office Wi-Fi is needed. For more speed
+with Android, use a hotspot:
 
-1. On an Android phone tap the Wi-Fi icon, then **Create hotspot**.
-2. Other Android phones (10+) in Bluetooth range see it on the same screen: tap **Join**. Without Bluetooth, scan the QR code with the camera.
-3. On iPhone, scan the QR code with the Camera app, then open Mesh Chat. To host from an iPhone, turn on Personal Hotspot in Settings.
+1. On an Android phone tap the **Connection** icon, then **Open hotspot**.
+2. Other Android phones (10+) in Bluetooth range tap **Connect to ...** on the same screen.
+3. On iPhone and iPad tap **Connect to ...** too, when the build has the Hotspot Configuration capability. Otherwise scan the QR code with the Camera app, then open Mesh Chat. If it does not notice the hotspot, tap **I joined the hotspot**.
 
-The hotspot has no internet and closes when the app does.
+The hotspot has no internet and closes when the app does. To cover a large
+area, keep devices with Mesh Chat open in between: they relay the messages.
 
 ## iPhone and iPad signing
 

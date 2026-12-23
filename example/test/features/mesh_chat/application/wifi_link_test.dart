@@ -13,17 +13,19 @@ void main() {
   late MeshNetwork mesh;
   late WifiLink link;
   late List<MeshMessage> sent;
+  late Set<String> addresses;
+  var canHost = true;
 
   setUp(() async {
     calls.clear();
     failure = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
-      if (call.method == 'support') return {'canHost': true, 'canJoin': true};
-      if (failure case final code? when const {
-        'host',
-        'join',
-      }.contains(call.method)) {
+      if (call.method == 'support') {
+        return {'canHost': canHost, 'canJoin': true};
+      }
+      if (failure case final code?
+          when const {'host', 'join'}.contains(call.method)) {
         throw PlatformException(code: code);
       }
       if (call.method == 'host') {
@@ -38,7 +40,12 @@ void main() {
     sent = [];
     mesh.onMessage.listen(sent.add);
     await mesh.start(userId: 'me', userName: 'Me');
-    link = WifiLink(mesh, requestPermissions: () async => true);
+    addresses = {'10.155.150.91'};
+    link = WifiLink(
+      mesh,
+      requestPermissions: () async => true,
+      localAddresses: () async => addresses,
+    );
     await pumpEventQueue();
   });
 
@@ -72,9 +79,7 @@ void main() {
     final now = DateTime.now();
     expect(link.handle(from(opened, now)), isTrue);
     expect(link.invites.single.credentials.password, 'secret123');
-    link.handle(
-      from(sent.last.payload, now.add(const Duration(seconds: 1))),
-    );
+    link.handle(from(sent.last.payload, now.add(const Duration(seconds: 1))));
     expect(link.invites, isEmpty);
     // A late relayed copy must not bring the closed hotspot back.
     link.handle(from(opened, now));
@@ -96,6 +101,108 @@ void main() {
     await link.join(link.invites.single);
     expect(link.state, WifiLinkState.joined);
     expect(calls.last.arguments, {'ssid': 'S', 'password': 'secret123'});
+  });
+
+  test('a hotspot joined in Settings is noticed, and leaving it too', () async {
+    link.handle(
+      from(
+        '{"kind":"hotspot","ssid":"S","password":"secret123",'
+        '"address":"192.168.49.1"}',
+        DateTime.now(),
+      ),
+    );
+    await pumpEventQueue();
+    expect(link.onHotspot, isFalse, reason: 'still on the office network');
+
+    addresses = {'192.168.49.20'};
+    await link.checkNetwork();
+    expect(link.onHotspot, isTrue);
+    expect(link.joinedInSettings?.hostName, 'Hari');
+
+    addresses = {'10.155.150.91'};
+    await link.checkNetwork();
+    expect(link.onHotspot, isFalse);
+  });
+
+  test('confirming a join needs Wi-Fi and ends with the network', () async {
+    addresses = {};
+    await link.confirmJoined();
+    expect(link.onHotspot, isFalse);
+    expect(link.error, isNotNull);
+
+    addresses = {'192.168.49.20'};
+    await link.confirmJoined();
+    expect(link.onHotspot, isTrue);
+    addresses = {'10.155.150.91'};
+    await link.checkNetwork();
+    expect(link.onHotspot, isFalse);
+  });
+
+  test('an iPad joins with one tap, and falls back to the code', () async {
+    canHost = false;
+    addTearDown(() => canHost = true);
+    link.dispose();
+    link = WifiLink(
+      mesh,
+      requestPermissions: () async => true,
+      localAddresses: () async => addresses,
+    );
+    await pumpEventQueue();
+    link.handle(
+      from(
+        '{"kind":"hotspot","ssid":"S","password":"secret123",'
+        '"address":"192.168.49.1"}',
+        DateTime.now(),
+      ),
+    );
+    addresses = {'192.168.49.20'};
+    await link.connect();
+    expect(link.state, WifiLinkState.joined);
+
+    addresses = {};
+    await link.checkNetwork();
+    expect(link.state, WifiLinkState.idle);
+
+    failure = 'declined';
+    await link.connect();
+    expect(link.error, isNull);
+    failure = 'unsupported';
+    await link.connect();
+    expect(link.canJoin, isFalse);
+    expect(link.error, contains('password'));
+  });
+
+  test('an invite is offered until dismissed, and a new one again', () async {
+    final now = DateTime.now();
+    link.handle(
+      from('{"kind":"hotspot","ssid":"S","password":"secret123"}', now),
+    );
+    expect(link.pendingInvite?.hostName, 'Hari');
+    link.dismissInvite();
+    expect(link.pendingInvite, isNull);
+    link.handle(
+      from(
+        '{"kind":"hotspot","ssid":"T","password":"secret123"}',
+        now.add(const Duration(seconds: 1)),
+      ),
+    );
+    expect(link.pendingInvite?.credentials.ssid, 'T');
+    await link.connect();
+    expect(link.pendingInvite, isNull);
+  });
+
+  test('connect joins an open hotspot, otherwise opens one', () async {
+    await link.connect();
+    expect(link.state, WifiLinkState.hosting);
+    await link.disconnect();
+    link.handle(
+      from(
+        '{"kind":"hotspot","ssid":"S","password":"secret123"}',
+        DateTime.now(),
+      ),
+    );
+    await link.connect();
+    expect(link.state, WifiLinkState.joined);
   });
 
   test('other commands are left alone', () {

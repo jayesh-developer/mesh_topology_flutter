@@ -22,8 +22,7 @@ class _PrefsBackend implements KeyValueBackend {
 }
 
 class MemoryKeyValueBackend implements KeyValueBackend {
-  MemoryKeyValueBackend([Map<String, String>? initial])
-    : _data = {...?initial};
+  MemoryKeyValueBackend([Map<String, String>? initial]) : _data = {...?initial};
 
   final Map<String, String> _data;
 
