@@ -93,6 +93,9 @@ class MeshRouter {
 
   final _seen = SeenIds(8192);
   final _queue = <_Pending>[];
+
+  /// Messages being offered right now (not all of them are queued yet).
+  final _offering = <_Pending>{};
   final _nodes = <String, MeshNode>{};
   final _persistedAt = <String, DateTime>{};
   final _nameChangedAt = <String, DateTime>{};
@@ -394,6 +397,7 @@ class MeshRouter {
     // frame cannot be replayed into a node that merely forgot it.
     if (!_seen.add(message.id, message.createdAt.add(_config.maxAge),
         now: now)) {
+      _markHeldBy(message);
       return;
     }
     if (message.isExpiredAt(now)) return;
@@ -417,6 +421,17 @@ class MeshRouter {
       await _deliver(message.forwarded(userId));
     }
     MeshLogger.mesh('Received ${message.type.name} (hop ${message.hopCount})');
+  }
+
+  /// Another copy came back: everyone it travelled through has the message
+  /// and need not be offered it. In a crowd this saves most of the airtime.
+  void _markHeldBy(MeshMessage copy) {
+    for (final pending in {..._offering, ..._queue}) {
+      if (pending.message.id != copy.id) continue;
+      for (final id in copy.visitedNodes) {
+        if (id != _userId) pending.delivered.addAll([id, _tokens.of(id)]);
+      }
+    }
   }
 
   /// The previous hop is a neighbour: remember which user owns its token.
@@ -584,6 +599,15 @@ class MeshRouter {
   }
 
   Future<void> _offer(_Pending pending) async {
+    _offering.add(pending);
+    try {
+      await _offerToTransports(pending);
+    } finally {
+      _offering.remove(pending);
+    }
+  }
+
+  Future<void> _offerToTransports(_Pending pending) async {
     final running = {
       for (final t in _transports)
         if (t.isActive) t.type,

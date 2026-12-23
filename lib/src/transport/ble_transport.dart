@@ -37,8 +37,18 @@ class BleTransport implements MeshTransport {
   /// fails them and backs the peer off.
   static const _connectTimeout = Duration(seconds: 10);
 
-  /// Android's GATT client tops out around seven concurrent links.
+  /// Outgoing links kept open at most.
   static const _maxLinks = 6;
+
+  /// Connections a phone's radio holds at once, in both directions: links
+  /// other phones opened to this one take slots from the same pool.
+  static const _radioSlots = 7;
+
+  /// A connect that fails sooner than this was refused, not out of range.
+  static const _refusalTime = Duration(seconds: 3);
+
+  /// How long a link limit learnt from a refusal is trusted.
+  static const _learntLimitAge = Duration(minutes: 2);
 
   /// Sightings of one address closer than this are not reported again.
   static const _directSignalAge = Duration(seconds: 10);
@@ -94,6 +104,13 @@ class BleTransport implements MeshTransport {
 
   // Subscribed centrals whose routing token was learned from a mesh frame.
   final _subscribers = <String, String?>{};
+
+  /// Phones connected to this one, with their token once a frame told it.
+  final _inbound = <String, String?>{};
+
+  /// Links that fitted when the radio last refused one more (accessories
+  /// and other apps take slots this transport cannot see).
+  ({int links, DateTime at})? _learntLimit;
 
   final _radio = RadioQueue();
 
@@ -292,9 +309,19 @@ class BleTransport implements MeshTransport {
                   accepted.add(entry.value);
                 }
               }
-              for (final address in targets) {
+              // Open links first: those peers get the message at once and
+              // relay it while the slower new connections are made.
+              for (final address in [
+                ...targets.where(_links.containsKey),
+                ...targets.where((a) => !_links.containsKey(a)),
+              ]) {
                 if (generation != _generation) break;
-                if (accepted.contains(_peers[address]?.token)) continue;
+                final token = _peers[address]?.token;
+                // [delivered] grows while this runs: a peer whose relayed
+                // copy came back has the message already.
+                if (accepted.contains(token) || delivered.contains(token)) {
+                  continue;
+                }
                 if (await _sendFrame(address, frame, generation)) {
                   accepted.add(_peers[address]?.key(address) ?? '?$address');
                 }
@@ -345,6 +372,8 @@ class BleTransport implements MeshTransport {
     _backoff.clear();
     _readers.clear();
     _subscribers.clear();
+    _inbound.clear();
+    _learntLimit = null;
     try {
       await FlutterBluePlus.stopScan();
     } catch (_) {}
@@ -606,10 +635,7 @@ class BleTransport implements MeshTransport {
   /// seconds, which an SOS or a siren-stop cannot afford.
   Future<_PeerLink> _openLink(String address, int generation) async {
     final device = BluetoothDevice.fromId(address);
-    // flutter_blue_plus negotiates the MTU right after connecting (Android);
-    // iOS reports the negotiated value itself.
-    await device.connect(
-        license: License.nonprofit, timeout: _connectTimeout, mtu: 247);
+    await _connect(device, generation);
     try {
       if (generation != _generation) throw StateError('Transport stopped');
       final services = await device.discoverServices();
@@ -652,7 +678,6 @@ class BleTransport implements MeshTransport {
       if (generation != _generation || _links[address] != link) {
         throw StateError('Transport link closed');
       }
-      _evictSurplusLinks();
       return link;
     } catch (_) {
       // Setup failed after the connect succeeded: hand the slot back.
@@ -670,7 +695,7 @@ class BleTransport implements MeshTransport {
     await link.indications?.cancel();
     _readers.remove('indication:$address');
     try {
-      await link.device.disconnect();
+      await link.device.disconnect(timeout: 5);
     } catch (_) {}
   }
 
@@ -680,13 +705,55 @@ class BleTransport implements MeshTransport {
     }
   }
 
-  /// The least recently used link gives up its slot first.
-  void _evictSurplusLinks() {
-    while (_links.length > _maxLinks) {
-      final oldest = _links.entries.reduce(
-          (a, b) => a.value.lastUsed.isBefore(b.value.lastUsed) ? a : b);
-      unawaited(_closeLink(oldest.key));
+  /// Connects once a radio slot is free. With more peers in range than
+  /// slots, the links take turns; waiting for a slot nobody gives up would
+  /// leave every further peer without the message.
+  Future<void> _connect(BluetoothDevice device, int generation) async {
+    while (_links.length >= _linkLimit) {
+      await _closeOldestLink();
     }
+    if (generation != _generation) throw StateError('Transport stopped');
+    // flutter_blue_plus negotiates the MTU right after connecting (Android);
+    // iOS reports the negotiated value itself.
+    Future<void> connect() => device.connect(
+        license: License.nonprofit, timeout: _connectTimeout, mtu: 247);
+    final elapsed = Stopwatch()..start();
+    try {
+      await connect();
+    } catch (_) {
+      // Possibly out of slots, taken by something not counted here.
+      if (_links.length + _extraInbound < 3 || _links.isEmpty) rethrow;
+      await _closeOldestLink();
+      if (elapsed.elapsed > _refusalTime || generation != _generation) rethrow;
+      await connect();
+      _learntLimit = (links: _links.length + 1, at: DateTime.now());
+    }
+  }
+
+  /// Incoming connections from phones this one has no link to itself; the
+  /// two directions between a pair normally share one connection.
+  int get _extraInbound {
+    final linked = {for (final a in _links.keys) _peers[a]?.token};
+    return _inbound.values.where((t) => t == null || !linked.contains(t)).length;
+  }
+
+  /// Outgoing links that fit beside the incoming ones, always at least one.
+  int get _linkLimit {
+    var limit = min(_maxLinks, _radioSlots - _extraInbound);
+    final learnt = _learntLimit;
+    if (learnt != null &&
+        DateTime.now().difference(learnt.at) < _learntLimitAge) {
+      limit = min(limit, learnt.links);
+    }
+    return max(1, limit);
+  }
+
+  /// The least recently used link gives up its slot first.
+  Future<void> _closeOldestLink() async {
+    if (_links.isEmpty) return;
+    final oldest = _links.entries.reduce(
+        (a, b) => a.value.lastUsed.isBefore(b.value.lastUsed) ? a : b);
+    await _closeLink(oldest.key);
   }
 
   // ---------------------------------------------------------------------------
@@ -721,6 +788,8 @@ class BleTransport implements MeshTransport {
       _scanning = false;
       _readers.clear();
       _subscribers.clear();
+      _inbound.clear();
+      _learntLimit = null;
       await _closeAllLinks();
       MeshLogger.ble('Adapter off');
     } else if (state == BluetoothAdapterState.on) {
@@ -750,15 +819,18 @@ class BleTransport implements MeshTransport {
         if (args is! Map) return;
         final device = args['deviceId'], data = args['data'];
         if (device is! String || data is! Uint8List) return;
+        if (_wantScan) _inbound.putIfAbsent(device, () => null);
         _onChunk(device, data);
       case 'onBleSubscriber':
         if (_wantScan && args is Map && args['deviceId'] is String) {
           _subscribers[args['deviceId'] as String] = null;
+          _inbound.putIfAbsent(args['deviceId'] as String, () => null);
         }
       case 'onBleDisconnected':
         if (args is Map && args['deviceId'] is String) {
           _readers.remove(args['deviceId']);
           _subscribers.remove(args['deviceId']);
+          _inbound.remove(args['deviceId']);
         }
       case 'onPeripheralState':
         if (args is! Map) return;
@@ -779,6 +851,9 @@ class BleTransport implements MeshTransport {
         MeshLogger.ble('Rejected a frame (${body.length} B)');
       } else if (!_messages.isClosed) {
         final hop = message.lastHop;
+        if (hop != null && _inbound.containsKey(device)) {
+          _inbound[device] = _tokens.of(hop);
+        }
         if (hop != null && _subscribers.containsKey(device)) {
           final token = _tokens.of(hop);
           final newPath = _subscribers[device] != token;

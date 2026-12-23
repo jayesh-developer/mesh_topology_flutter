@@ -12,6 +12,10 @@
 - `WifiHotspot.join` works on iOS with the Hotspot Configuration entitlement.
 - `MeshNetwork.isWaiting` tells whether a message still has no route.
 - iOS: dropped `TransportType.nearby` links reconnect by themselves.
+- Fixed: with more than about five phones in range, Bluetooth messages did not
+  reach the others. Incoming links now count towards the radio's connection
+  slots, and links take turns when there are more peers than slots.
+- A peer whose relayed copy came back is not sent the same message again.
 
 ## 1.0.1
 

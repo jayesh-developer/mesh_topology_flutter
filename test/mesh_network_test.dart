@@ -74,6 +74,57 @@ void main() {
       expect(ns[0].received, isEmpty);
     });
 
+    test('a relay skips a peer whose own copy came back meanwhile', () async {
+      final air = FakeAir();
+      final [a, b, c, d] = [for (final id in 'abcd'.split('')) Node(air, id)];
+      air
+        ..link(a.radio, b.radio)
+        ..link(a.radio, c.radio)
+        ..link(b.radio, d.radio)
+        ..link(c.radio, d.radio);
+      for (final n in [a, b, c, d]) {
+        await n.start();
+        addTearDown(n.mesh.dispose);
+      }
+      await settle();
+      final gate = d.radio.gate = Completer<void>();
+      final before = d.radio.frames.length;
+
+      await a.mesh.sendText('hello');
+      await settle(); // both copies reach d while its radio is still busy
+      gate.complete();
+      await settle();
+
+      expect(d.received.where((m) => m.payload == 'hello'), hasLength(1));
+      expect(d.radio.frames.length, before);
+    });
+
+    test('30 devices with six links each all get every message', () async {
+      final air = FakeAir();
+      final nodes = [for (var i = 0; i < 30; i++) Node(air, 'n$i')];
+      for (var i = 0; i < 30; i++) {
+        for (var step = 1; step <= 3; step++) {
+          air.link(nodes[i].radio, nodes[(i + step) % 30].radio);
+        }
+      }
+      for (final n in nodes) {
+        await n.start();
+        addTearDown(n.mesh.dispose);
+      }
+      for (final n in nodes) {
+        await n.mesh.sendText('from ${n.id}');
+      }
+      for (var i = 0; i < 10; i++) {
+        await settle();
+      }
+      for (final n in nodes) {
+        expect(
+          n.received.where((m) => m.type == MessageType.text).map((m) => m.payload).toSet(),
+          {for (final o in nodes) if (o != n) 'from ${o.id}'},
+        );
+      }
+    });
+
     test('a relay stops at its own hop limit', () async {
       final ns = await network(['a', 'b', 'c', 'd'], config: const MeshConfig(maxHops: 1));
       chain(ns);
