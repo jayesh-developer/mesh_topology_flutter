@@ -29,7 +29,7 @@ area, keep devices with Mesh Chat open in between: they relay the messages.
 
 ## iPhone and iPad signing
 
-Runner uses the bundle ID `com.iknowa.tradeapp.dev` and no signing team. In Xcode, open `example/ios/Runner.xcworkspace`, pick your own team under Signing & Capabilities (change the bundle ID if Xcode asks), then run on a real device.
+In Xcode, open `example/ios/Runner.xcworkspace`, pick your own team and bundle ID under Signing & Capabilities, then run on a real device.
 
 The iOS peer ID lives in the Keychain Sharing group for the current bundle ID. An existing install migrates its previous peer ID on first launch, so saved one-to-one conversations can still use the same ID.
 
