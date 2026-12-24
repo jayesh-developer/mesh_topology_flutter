@@ -289,6 +289,205 @@ void main() {
     });
   });
 
+  group('topology', () {
+    Future<Set<String>> linksSeenBy(Node n) async =>
+        {for (final l in await n.mesh.topology()) '${l.a}-${l.b}'};
+
+    test('every device learns the links of the whole mesh', () async {
+      final ns = await network(['a', 'b', 'c', 'd']);
+      chain(ns);
+      // The first round tells who is who, the second carries the links.
+      for (var round = 0; round < 2; round++) {
+        for (final n in ns) {
+          await n.mesh.announcePresence(relay: true);
+          await settle();
+        }
+      }
+      for (final n in ns) {
+        expect(await linksSeenBy(n), {'a-b', 'b-c', 'c-d'}, reason: n.id);
+      }
+      expect((await ns.first.mesh.topology()).first.transports, {TransportType.ble});
+    });
+
+    test('the links of a device that went silent disappear', () async {
+      var now = DateTime.now();
+      final [a, b, c] = [for (final id in ['a', 'b', 'c']) Node(air, id, clock: () => now)];
+      nodes.addAll([a, b, c]);
+      for (final n in [a, b, c]) {
+        await n.start();
+      }
+      chain([a, b, c]);
+      for (var round = 0; round < 2; round++) {
+        for (final n in [a, b, c]) {
+          await n.mesh.announcePresence(relay: true);
+          await settle();
+        }
+      }
+      expect(await linksSeenBy(a), {'a-b', 'b-c'});
+      now = now.add(const Duration(seconds: 80));
+      expect(await linksSeenBy(a), {'a-b'}, reason: 'own links are live');
+    });
+
+    test('malformed links do not cost the message', () {
+      final now = DateTime.now();
+      final wire = MeshMessage(
+        id: 'm',
+        senderId: 'a',
+        senderName: 'A',
+        type: MessageType.presence,
+        priority: MessagePriority.low,
+        payload: 'mesh',
+        createdAt: now,
+        expiresAt: now.add(const Duration(seconds: 45)),
+        visitedNodes: const ['a'],
+      ).toWire(now)
+        ..['links'] = {'ble': ['b', 7, ''], 'nearby': 'x', 'warp': ['c']};
+      final parsed = MeshMessage.fromWire(
+        wire,
+        receivedAt: now,
+        maxTtl: const Duration(hours: 1),
+        maxClockSkew: const Duration(hours: 1),
+        maxPayloadBytes: 1024,
+      );
+      expect(parsed.links, {
+        TransportType.ble: ['b'],
+      });
+      expect(parsed.forwarded('b').links, parsed.links);
+    });
+  });
+
+  group('best path', () {
+    /// Lets every device report its links to all others.
+    Future<void> learnLinks(List<Node> ns) async {
+      for (var round = 0; round < 2; round++) {
+        for (final n in ns) {
+          await n.mesh.announcePresence(relay: true);
+          await settle();
+        }
+      }
+      for (final n in ns) {
+        n.radio.frames.clear();
+      }
+    }
+
+    /// a - b - c - d, and the detour a - x - y - z - d.
+    Future<Map<String, Node>> detour({DateTime Function()? clock}) async {
+      final ns = {
+        for (final id in ['a', 'b', 'c', 'd', 'x', 'y', 'z']) id: Node(air, id, clock: clock),
+      };
+      nodes.addAll(ns.values);
+      for (final n in ns.values) {
+        await n.start();
+      }
+      chain([for (final id in ['a', 'b', 'c', 'd']) ns[id]!]);
+      chain([for (final id in ['a', 'x', 'y', 'z', 'd']) ns[id]!]);
+      await learnLinks(ns.values.toList());
+      return ns;
+    }
+
+    test('a direct message takes only the shortest route', () async {
+      final ns = await detour();
+      await ns['a']!.mesh.sendText('hi', targetId: 'd');
+      await settle();
+      expect(ns['d']!.received.where((m) => m.type == MessageType.text).single.visitedNodes,
+          ['a', 'b', 'c']);
+      expect(ns['x']!.radio.frames, isEmpty);
+      expect(ns.values.fold(0, (n, node) => n + node.radio.frames.length), 3);
+    });
+
+    test('a broadcast still reaches everyone', () async {
+      final ns = await detour();
+      await ns['a']!.mesh.sendText('all');
+      await settle();
+      for (final n in ns.values.where((n) => n.id != 'a')) {
+        expect(n.received.where((m) => m.payload == 'all'), hasLength(1), reason: n.id);
+      }
+    });
+
+    test('when the next device is gone the message takes the other way', () async {
+      final ns = await detour();
+      air.unlink(ns['a']!.radio, ns['b']!.radio);
+      await ns['a']!.mesh.sendText('hi', targetId: 'd');
+      await settle();
+      expect(ns['d']!.received.where((m) => m.payload == 'hi').single.visitedNodes,
+          ['a', 'x', 'y', 'z']);
+    });
+
+    test('a message lost with a link arrives by resend, reported once', () async {
+      final ns = await detour();
+      final repeats = <MeshMessage>[];
+      ns['d']!.mesh.onResent.listen(repeats.add);
+      ns['b']!.radio.swallow = true; // b takes it, but it never leaves
+      final sent = await ns['a']!.mesh.sendText('hi', targetId: 'd');
+      await settle();
+      expect(ns['d']!.received.where((m) => m.payload == 'hi'), isEmpty);
+
+      expect(await ns['a']!.mesh.resend(sent), isTrue);
+      await settle();
+      expect(ns['d']!.received.where((m) => m.payload == 'hi'), hasLength(1));
+      expect(repeats, isEmpty);
+
+      // The confirmation got lost: the next try is only a repeat.
+      expect(await ns['a']!.mesh.resend(sent), isTrue);
+      await settle();
+      expect(ns['d']!.received.where((m) => m.payload == 'hi'), hasLength(1));
+      expect(repeats.map((m) => m.id), [sent.id]);
+
+      ns['a']!.mesh.confirmDelivered([sent.id]);
+      expect(ns['a']!.mesh.isWaiting(sent.id), isFalse);
+    });
+
+    test('relays that already carried a message carry its resend', () async {
+      final ns = await network(['a', 'b', 'c']);
+      chain(ns);
+      await learnLinks(ns);
+      ns[1].radio.swallow = true;
+      final sent = await ns[0].mesh.sendText('hi', targetId: 'c');
+      await settle();
+      expect(ns[2].received.where((m) => m.payload == 'hi'), isEmpty);
+      ns[1].radio.swallow = false;
+      await ns[0].mesh.resend(sent);
+      await settle();
+      expect(ns[2].received.where((m) => m.payload == 'hi'), hasLength(1));
+    });
+
+    test('only own messages can be sent again', () async {
+      final [a, b] = await network(['a', 'b']);
+      air.link(a.radio, b.radio);
+      final direct = await a.mesh.sendText('hi', targetId: 'b');
+      await settle();
+      expect(await b.mesh.resend(direct), isFalse);
+    });
+
+    test('a broadcast lost on a relay reaches everyone by resend, once', () async {
+      final ns = await network(['a', 'b', 'c']);
+      chain(ns);
+      final repeats = <String>[];
+      ns[1].mesh.onResent.listen((m) => repeats.add(m.id));
+      ns[1].radio.swallow = true;
+      final sent = await ns[0].mesh.sendText('all');
+      await settle();
+      expect(ns[2].received.where((m) => m.payload == 'all'), isEmpty);
+      ns[1].radio.swallow = false;
+      expect(await ns[0].mesh.resend(sent), isTrue);
+      await settle();
+      for (final n in ns.skip(1)) {
+        expect(n.received.where((m) => m.payload == 'all'), hasLength(1));
+      }
+      expect(repeats, [sent.id]);
+    });
+
+    test('reconnecting keeps the mesh working', () async {
+      final [a, b] = await network(['a', 'b']);
+      air.link(a.radio, b.radio);
+      await a.mesh.reconnect();
+      expect(a.mesh.isRunning, isTrue);
+      await a.mesh.sendText('back');
+      await settle();
+      expect(b.received.where((m) => m.payload == 'back'), hasLength(1));
+    });
+  });
+
   group('store and forward', () {
     test('a message sent with nobody in range goes out when a peer appears', () async {
       final ns = await network(['a', 'b']);
@@ -623,7 +822,7 @@ void main() {
               strategy: TransportStrategy.lowPower,
               batteryLevel: 0.05,
               running: both),
-          [TransportType.ble, TransportType.nearby]);
+          [TransportType.nearby, TransportType.ble]);
     });
 
     test('a message is never left without a road', () {

@@ -70,12 +70,18 @@ class MessageBubble extends StatelessWidget {
     required this.mine,
     required this.showSender,
     this.status = MessageDeliveryStatus.sent,
+    this.notDelivered = false,
+    this.onRetry,
   });
 
   final MeshMessage message;
   final bool mine;
   final bool showSender;
   final MessageDeliveryStatus status;
+  final bool notDelivered;
+
+  /// Sends an undelivered message again.
+  final VoidCallback? onRetry;
 
   Future<void> _copyMessage(BuildContext context) async {
     await Clipboard.setData(ClipboardData(text: message.payload));
@@ -107,6 +113,7 @@ class MessageBubble extends StatelessWidget {
           child: Align(
             alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
             child: GestureDetector(
+              onTap: onRetry,
               onLongPress: () => _copyMessage(context),
               child: Container(
                 padding: const EdgeInsets.symmetric(
@@ -165,7 +172,20 @@ class MessageBubble extends StatelessWidget {
                         ),
                         if (mine) ...[
                           const SizedBox(width: 8),
-                          DeliveryStatusIndicator(status: status),
+                          if (notDelivered)
+                            Flexible(
+                              child: Text(
+                                onRetry == null
+                                    ? 'Not delivered'
+                                    : 'Not delivered · Tap to retry',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.error,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            )
+                          else
+                            DeliveryStatusIndicator(status: status),
                         ],
                       ],
                     ),

@@ -8,6 +8,7 @@ import 'package:geolocator/geolocator.dart';
 
 import '../data/chat_archive.dart';
 import '../data/chat_profile.dart';
+import 'app_log.dart';
 import 'background_mesh_service.dart';
 import 'mesh_distances.dart';
 import 'message_receipts.dart';
@@ -38,6 +39,22 @@ class DirectChatSummary {
   final int? rssi;
 }
 
+/// A message on its way, with when to try it again.
+class _Unconfirmed {
+  _Unconfirmed(this.message, [Iterable<String> expected = const []])
+    : expected = expected.toSet(),
+      next = DateTime.now().add(const Duration(seconds: 15));
+
+  final MeshMessage message;
+
+  /// Who was in the mesh when it was sent, and who has it for certain.
+  final Set<String> expected;
+  final confirmedBy = <String>{};
+  DateTime next;
+  int tries = 0;
+  bool logged = false;
+}
+
 enum ConnectionProblem { permission, bluetoothOff }
 
 /// Owns the local profile, mesh connection, receipts, and conversation data.
@@ -48,6 +65,7 @@ class MeshChatSession extends ChangeNotifier {
     BackgroundMeshService? background,
     MeshNetwork? mesh,
     Future<bool> Function()? requestPermissions,
+    AppLog? log,
     bool autoInitialize = true,
   }) : _profiles = profiles ?? ChatProfileStore(),
        _archive = archive ?? ChatArchive(),
@@ -69,15 +87,24 @@ class MeshChatSession extends ChangeNotifier {
                // Indoors a hop is often only 20-30 m: allow enough of them
                // to cross a large office.
                maxHops: 20,
-               networkKey: _demoKey,
+               // TEST BUILDS ONLY: without a networkKey chats are readable by
+               // anyone in range. Before a release set a private key and
+               // correct ITSAppUsesNonExemptEncryption in Info.plist.
                bleContinuousDiscovery: true,
                commandTtl: const Duration(hours: 6),
                strategy: TransportStrategy.maxPerformance,
              ),
            ) {
-    wifi = WifiLink(_mesh)..addListener(notifyListeners);
+    this.log =
+        log ??
+        AppLog(
+          nameOf: (peer) => _peers[_mesh.userIdOf(peer) ?? peer],
+          file: AppLog.defaultFile,
+        );
+    wifi = WifiLink(_mesh)..addListener(_onWifiChanged);
     _subscriptions
       ..add(_mesh.onMessage.listen(_receive))
+      ..add(_mesh.onResent.listen(_confirmAgain))
       ..add(
         _mesh.onNeighborDiscovered.listen((_) {
           if (_disposed) return;
@@ -102,6 +129,13 @@ class MeshChatSession extends ChangeNotifier {
       ..add(
         MeshNetwork.radioState.listen((radio) {
           if (_disposed) return;
+          if (radio != RadioState.on && radio != _radio) {
+            this.log.add('Bluetooth', switch (radio) {
+              RadioState.off => 'Bluetooth is off',
+              RadioState.unauthorized => 'Bluetooth is not allowed in Settings',
+              _ => 'Bluetooth is unavailable',
+            }, isFailure: true);
+          }
           _update(() => _radio = radio);
           if (radio == RadioState.on) unawaited(_ensureJoined());
         }),
@@ -111,14 +145,10 @@ class MeshChatSession extends ChangeNotifier {
     }
   }
 
-  // Public demo key shared by all installs. Use an out-of-band team key in
-  // an app that carries sensitive messages.
   /// Bluetooth alone is enough to run; the rest only adds faster links.
   static Future<bool> _askPermissions() async =>
       await MeshNetwork.requestPermissions(nearby: true) ||
       await MeshNetwork.requestPermissions();
-
-  static final _demoKey = List<int>.generate(32, (i) => i * 37 % 256);
 
   final MeshNetwork _mesh;
   final ChatArchiveStore _archive;
@@ -126,6 +156,9 @@ class MeshChatSession extends ChangeNotifier {
   final BackgroundMeshService _background;
   final Future<bool> Function() _requestPermissions;
   final distances = MeshDistances();
+
+  /// Failures and events, for the Logs screen.
+  late final AppLog log;
 
   /// Hotspot hosting and joining.
   late final WifiLink wifi;
@@ -144,6 +177,21 @@ class MeshChatSession extends ChangeNotifier {
   final _subscriptions = <StreamSubscription<Object?>>[];
 
   Timer? _heartbeat;
+  Timer? _monitor;
+  List<MeshLink> _links = const [];
+
+  /// Names of the devices in the mesh when last checked.
+  Map<String, String> _present = const {};
+
+  /// Messages sent from here that nobody has confirmed yet.
+  final _unconfirmed = <String, _Unconfirmed>{};
+
+  /// Direct messages that stay unconfirmed after several tries.
+  final _notDelivered = <String>{};
+  static const _triesBeforeFailed = 3;
+  static const _maxTries = 10;
+  static const _confirmWithin = Duration(seconds: 60);
+  String? _loggedWifiError;
   RadioState? _radio;
   String? _userId;
   String? _displayName;
@@ -187,6 +235,20 @@ class MeshChatSession extends ChangeNotifier {
         );
         return byName == 0 ? a.node.id.compareTo(b.node.id) : byName;
       });
+
+  /// Every direct link between devices of the mesh.
+  List<MeshLink> get meshLinks => _links;
+
+  /// What links this device to [peer] directly right now.
+  Set<TransportType> linksTo(String peer) => {
+    for (final link in _links)
+      if (link.touches(peer) && link.touches(_userId ?? '')) ...link.transports,
+  };
+
+  /// How many devices this one is linked to over [test]'s transports.
+  int linkCount(bool Function(TransportType type) test) => _links
+      .where((l) => l.touches(_userId ?? '') && l.transports.any(test))
+      .length;
 
   bool get permissionDenied => _permissionDenied;
   bool get hasUnreadPeers => _unreadCounts.entries.any(
@@ -331,6 +393,7 @@ class MeshChatSession extends ChangeNotifier {
       targetId: targetId,
       waitForTransport: false,
     );
+    _unconfirmed[message.id] = _Unconfirmed(message, _present.keys);
     if (!_disposed && !_statuses.containsKey(message.id)) {
       _statuses[message.id] = MessageDeliveryStatus.sent;
       notifyListeners();
@@ -338,7 +401,157 @@ class MeshChatSession extends ChangeNotifier {
     return message;
   }
 
-  void reportError(String? error) => _update(() => _error = error);
+  /// Repeats what was not confirmed: direct messages after 15 s, 30 s, then
+  /// every minute, Nearby Chat up to three times while someone who was there
+  /// has not confirmed. Logs what stays unsent.
+  void _checkUnconfirmed(Set<String> present) {
+    final now = DateTime.now();
+    _unconfirmed.removeWhere((id, entry) {
+      final message = entry.message;
+      final target = message.targetId;
+      if (target == null) return _checkNearby(entry, present, now);
+      if (_isConfirmed(id)) return true;
+      final to = _peers[target] ?? 'a device';
+      if (!entry.logged && now.difference(message.createdAt) > _confirmWithin) {
+        entry.logged = true;
+        log.add(
+          'Message',
+          present.contains(target)
+              ? 'Message to $to was sent, but nobody confirmed it after '
+                    '${_confirmWithin.inSeconds} seconds'
+              : 'Message to $to is still waiting: no route to that device',
+          isFailure: true,
+        );
+      }
+      if (message.isExpiredAt(now)) {
+        _notDelivered.add(id);
+        log.add(
+          'Message',
+          'Message to $to expired undelivered',
+          isFailure: true,
+        );
+        return true;
+      }
+      // Without a route the message waits in the mesh queue instead.
+      if (!present.contains(target) || now.isBefore(entry.next)) return false;
+      if (entry.tries >= _triesBeforeFailed) _notDelivered.add(id);
+      if (entry.tries >= _maxTries) return true;
+      _resend(entry);
+      return false;
+    });
+  }
+
+  /// Returns whether nothing more is to be done for a Nearby Chat message.
+  bool _checkNearby(_Unconfirmed entry, Set<String> present, DateTime now) {
+    final id = entry.message.id;
+    if (!_messages.containsKey(id) || entry.message.isExpiredAt(now)) {
+      return true;
+    }
+    if (now.isBefore(entry.next)) return false;
+    // Devices that join later catch up by themselves.
+    final missing = entry.expected
+        .difference(entry.confirmedBy)
+        .intersection(present);
+    if (missing.isEmpty) {
+      return entry.confirmedBy.isNotEmpty || entry.expected.isEmpty;
+    }
+    if (entry.tries < _triesBeforeFailed) {
+      _resend(entry);
+      return false;
+    }
+    if (entry.confirmedBy.isEmpty) _notDelivered.add(id);
+    log.add(
+      'Message',
+      'Nearby Chat message not confirmed by '
+          '${missing.map((p) => _peers[p] ?? 'a device').join(', ')}',
+      isFailure: true,
+    );
+    return true;
+  }
+
+  bool _isConfirmed(String id) =>
+      (_statuses[id] ?? MessageDeliveryStatus.sent).index >
+      MessageDeliveryStatus.sent.index;
+
+  void _resend(_Unconfirmed entry) {
+    entry.tries++;
+    entry.next = DateTime.now().add(
+      entry.tries == 1
+          ? const Duration(seconds: 30)
+          : const Duration(minutes: 1),
+    );
+    log.add(
+      'Message',
+      'Sending again to ${entry.message.isBroadcast ? 'Nearby Chat' : _peers[entry.message.targetId] ?? 'a device'} '
+          '(try ${entry.tries + 1})',
+    );
+    unawaited(_mesh.resend(entry.message));
+  }
+
+  /// Whether the message [id] could not be delivered so far.
+  bool isNotDelivered(String id) => _notDelivered.contains(id);
+
+  /// Whether the user can send the undelivered message [id] again.
+  bool canRetry(String id) =>
+      isNotDelivered(id) && !(_messages[id]?.isExpired ?? true);
+
+  void retryMessage(String id) {
+    final message = _messages[id];
+    if (message == null || !canRetry(id)) return;
+    _notDelivered.remove(id);
+    _resend(
+      _unconfirmed[id] = _Unconfirmed(message, _present.keys)..logged = true,
+    );
+    notifyListeners();
+  }
+
+  bool _reconnecting = false;
+  bool get reconnecting => _reconnecting;
+
+  /// Restarts every link. Waiting messages are kept.
+  Future<void> reconnect() async {
+    if (_reconnecting || !_mesh.isRunning) return;
+    _update(() => _reconnecting = true);
+    try {
+      await _mesh.reconnect();
+      if (!_disposed) await _announce(repeatIfBusy: true);
+    } finally {
+      if (!_disposed) _update(() => _reconnecting = false);
+    }
+  }
+
+  void reportError(String? error) {
+    if (error != null) log.add('App', error, isFailure: true);
+    _update(() => _error = error);
+  }
+
+  void _onWifiChanged() {
+    final error = wifi.error;
+    if (error != null && error != _loggedWifiError) {
+      log.add('Hotspot', error, isFailure: true);
+    }
+    _loggedWifiError = error;
+    notifyListeners();
+  }
+
+  /// Notices what no event tells: links, devices that came or left, and
+  /// messages that stay unconfirmed.
+  Future<void> _check() async {
+    final links = await _mesh.topology();
+    if (_disposed) return;
+    final present = {for (final p in _mesh.meshPeers) p.node.id: p.node.name};
+    for (final MapEntry(key: id, value: name) in present.entries) {
+      if (!_present.containsKey(id)) log.add('Mesh', '$name joined the mesh');
+    }
+    for (final MapEntry(key: id, value: name) in _present.entries) {
+      if (!present.containsKey(id)) {
+        log.add('Mesh', '$name is no longer reachable', isFailure: true);
+      }
+    }
+    _present = present;
+    _checkUnconfirmed(present.keys.toSet());
+    _update(() => _links = links);
+  }
 
   void retryPermission() {
     _update(() => _permissionDenied = false);
@@ -469,6 +682,14 @@ class MeshChatSession extends ChangeNotifier {
         _nearbyMessages.sort(_compareMessagesDesc);
         for (final list in _directMessages.values) {
           list.sort(_compareMessagesDesc);
+          // Sent before the app was closed and still not confirmed.
+          for (final message in list) {
+            if (message.senderId == _userId &&
+                !message.isExpired &&
+                !_isConfirmed(message.id)) {
+              _unconfirmed[message.id] = _Unconfirmed(message);
+            }
+          }
         }
       });
       if (migrated.isNotEmpty) {
@@ -485,6 +706,7 @@ class MeshChatSession extends ChangeNotifier {
       }
     } catch (_) {
       if (_disposed) return;
+      log.add('App', 'Could not load local chat data', isFailure: true);
       _update(() {
         _profileLoaded = true;
         _error ??= 'Could not load local chat data.';
@@ -564,6 +786,20 @@ class MeshChatSession extends ChangeNotifier {
     }
   }
 
+  /// The sender did not get our confirmation.
+  void _confirmAgain(MeshMessage message) {
+    if (_disposed || message.type != MessageType.text) return;
+    unawaited(
+      _sendAck(
+        targetId: message.senderId,
+        status: _readAckSent.contains(message.id)
+            ? MessageDeliveryStatus.read
+            : MessageDeliveryStatus.delivered,
+        messageIds: [message.id],
+      ),
+    );
+  }
+
   bool _isConversationVisible(MeshMessage message) {
     if (!_appInForeground || !_inConversationScreen) return false;
     if (message.isBroadcast) return _peerId == null;
@@ -588,6 +824,7 @@ class MeshChatSession extends ChangeNotifier {
           )) {
         continue;
       }
+      _unconfirmed[id]?.confirmedBy.add(ackSenderId);
       final current = _statuses[id] ?? MessageDeliveryStatus.sent;
       final merged = MessageReceipts.merge(current, incoming);
       if (merged != current) {
@@ -596,6 +833,11 @@ class MeshChatSession extends ChangeNotifier {
       }
     }
     if (updates.isEmpty) return;
+    _notDelivered.removeAll(updates.keys);
+    // One reader of Nearby Chat does not mean everyone has the message.
+    _mesh.confirmDelivered(
+      updates.keys.where((id) => _messages[id]?.targetId != null),
+    );
     notifyListeners();
     unawaited(_archive.updateStatuses(updates));
   }
@@ -704,7 +946,7 @@ class MeshChatSession extends ChangeNotifier {
         readAckSent: readAckSent,
       );
     } catch (_) {
-      if (!_disposed) _update(() => _error = 'Could not save chat history.');
+      if (!_disposed) reportError('Could not save chat history.');
     }
   }
 
@@ -792,6 +1034,11 @@ class MeshChatSession extends ChangeNotifier {
     _update(() => _busy = true);
     try {
       if (!await _requestPermissions()) {
+        log.add(
+          'App',
+          'Permission to find devices was denied',
+          isFailure: true,
+        );
         if (!_disposed) _update(() => _permissionDenied = true);
         return;
       }
@@ -799,19 +1046,24 @@ class MeshChatSession extends ChangeNotifier {
       await _mesh.start(userId: userId, userName: name);
       if (_disposed) return;
       notifyListeners();
-      final bgStatus = await _background.requestPermissions();
-      await _background.startService();
-      final updatedBg = await _background.getStatus();
-      if (_disposed) return;
-      _backgroundStatus = updatedBg.supported ? updatedBg : bgStatus;
+      // Before anything that may wait for the user.
       _heartbeat = Timer.periodic(const Duration(seconds: 30), (_) {
         if (_disposed) return;
         notifyListeners();
         unawaited(_announce());
       });
+      _monitor = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => unawaited(_check()),
+      );
       unawaited(_announce());
+      final bgStatus = await _background.requestPermissions();
+      await _background.startService();
+      final updatedBg = await _background.getStatus();
+      if (_disposed) return;
+      _backgroundStatus = updatedBg.supported ? updatedBg : bgStatus;
     } catch (_) {
-      if (!_disposed) _update(() => _error = 'Could not start the mesh.');
+      if (!_disposed) reportError('Could not start the mesh.');
     } finally {
       if (!_disposed) _update(() => _busy = false);
     }
@@ -907,12 +1159,14 @@ class MeshChatSession extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _heartbeat?.cancel();
+    _monitor?.cancel();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
     wifi
-      ..removeListener(notifyListeners)
+      ..removeListener(_onWifiChanged)
       ..dispose();
+    log.dispose();
     unawaited(_background.stopService());
     unawaited(_mesh.dispose());
     unawaited(_archive.close());

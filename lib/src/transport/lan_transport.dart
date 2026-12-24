@@ -30,7 +30,7 @@ typedef LanEndpoint = ({InternetAddress address, int port});
 ///   the receiver answers with a receipt only a holder of the network key
 ///   can compute. A write into a socket whose peer just left the network
 ///   succeeds locally, so only the receipt counts as delivery.
-class LanTransport implements MeshTransport {
+class LanTransport implements MeshTransport, LinkReporting {
   LanTransport(
     MeshConfig config,
     this._codec,
@@ -118,6 +118,9 @@ class LanTransport implements MeshTransport {
 
   /// Peers on this Wi-Fi network right now.
   int get peerCount => _peers.length;
+
+  @override
+  Future<Set<String>> linkedPeers() async => _active ? {..._peers.keys} : {};
 
   @override
   TransportType get type => TransportType.lan;
@@ -342,7 +345,7 @@ class LanTransport implements MeshTransport {
 
   @override
   Future<Set<String>> broadcast(MeshMessage message,
-      {Set<String> delivered = const {}}) async {
+      {Set<String> delivered = const {}, Set<String>? only}) async {
     if (!_active || _peers.isEmpty) return const {};
     final skip = {
       ...delivered,
@@ -350,7 +353,7 @@ class LanTransport implements MeshTransport {
     };
     final targets = [
       for (final e in _peers.entries)
-        if (!skip.contains(e.key)) e,
+        if (!skip.contains(e.key) && (only == null || only.contains(e.key))) e,
     ];
     if (targets.isEmpty) return const {};
     final frame = _codec.encode(message);
@@ -362,6 +365,8 @@ class LanTransport implements MeshTransport {
           if (ok) {
             accepted.add(t.key);
           } else if (identical(_peers[t.key], t.value)) {
+            MeshLogger.failure('Hotspot', 'Could not send a message',
+                peer: t.key);
             // Probably gone; its next hello brings it back.
             _peers.remove(t.key);
           }

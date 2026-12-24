@@ -7,6 +7,7 @@ import 'config.dart';
 import 'logger.dart';
 import 'models/device_sighting.dart';
 import 'models/enums.dart';
+import 'models/mesh_link.dart';
 import 'models/mesh_message.dart';
 import 'models/mesh_node.dart';
 import 'protocol/codec.dart';
@@ -94,6 +95,7 @@ class MeshNetwork {
   final MeshRouter _router;
 
   String? _userId;
+  String _userName = '';
   bool _running = false;
   bool _disposed = false;
   Future<void> _lifecycle = Future.value();
@@ -137,6 +139,14 @@ class MeshNetwork {
 
   /// All known nodes, keyed by user id.
   Map<String, MeshNode> get knownNodes => _router.knownNodes;
+
+  /// Every direct link in the mesh and what carries it. This device's own
+  /// links are live; the others' are as of their last relayed
+  /// [announcePresence], and disappear 75 seconds after it.
+  Future<List<MeshLink>> topology() => _router.topology();
+
+  /// The user behind [MeshLogEntry.peer], when known.
+  String? userIdOf(String peer) => _router.userIdOf(peer);
 
   /// Transports that are currently up. Empty while running means nobody
   /// can be reached — typically Bluetooth is off or permission was denied.
@@ -266,6 +276,11 @@ class MeshNetwork {
   /// with [userId] to tell them apart).
   Stream<MeshMessage> get onMessage => _router.messages;
 
+  /// A message for this device that it already reported on [onMessage]
+  /// and that its sender sent again: the confirmation did not reach the
+  /// sender, so send it once more.
+  Stream<MeshMessage> get onResent => _router.resent;
+
   /// Emits whenever a node is discovered or updated.
   Stream<MeshNode> get onNodeChanged => _router.nodes;
 
@@ -304,6 +319,7 @@ class MeshNetwork {
     if (name.trim().isEmpty || name.length > 128) {
       throw ArgumentError('Display name must be 1–128 characters.');
     }
+    _userName = name;
     _router.setUserName(name);
   }
 
@@ -381,12 +397,30 @@ class MeshNetwork {
         rethrow;
       }
       _userId = userId;
+      _userName = userName;
       _running = true;
       MeshLogger.mesh(started.isEmpty
           ? 'Running, but no transport is up (Bluetooth off or permission missing?)'
           : 'Running on ${started.map((t) => t.name).join(', ')}');
     });
   }
+
+  /// Drops every link and starts discovery afresh, without losing messages
+  /// that wait. For a mesh that got stuck.
+  Future<void> reconnect() => _serial(() async {
+        final userId = _userId;
+        if (!_running || userId == null) return;
+        MeshLogger.mesh('Reconnecting');
+        for (final t in _transports) {
+          try {
+            await t.stop();
+            await t.start(userId: userId, userName: _userName);
+          } catch (e) {
+            MeshLogger.error('Mesh',
+                'Transport ${t.type.name} failed to restart (${e.runtimeType})');
+          }
+        }
+      });
 
   /// Stops the mesh; [start] may be called again. Live messages stay in
   /// the store and are offered again after the next [start].
@@ -447,14 +481,29 @@ class MeshNetwork {
         waitForTransport: waitForTransport,
       );
 
+  /// Sends a [message] of this device again under the same id, over
+  /// every path: for one that was not confirmed. A recipient
+  /// reports it only once ([onResent] tells about repeats). Returns `false`
+  /// for a message that expired or is not from here.
+  Future<bool> resend(MeshMessage message) => _router.resend(message);
+
+  /// Tells the mesh that the recipients confirmed these messages, so it
+  /// stops offering them.
+  void confirmDelivered(Iterable<String> messageIds) =>
+      _router.confirmDelivered(messageIds);
+
   /// Announces this node's name and id without sending its location.
   /// Set [relay] to reach peers outside direct radio range.
-  Future<MeshMessage> announcePresence({bool relay = false}) => _router.send(
+  /// A relayed announcement also carries this device's links, from which
+  /// every device builds [topology].
+  Future<MeshMessage> announcePresence({bool relay = false}) async =>
+      _router.send(
         type: MessageType.presence,
         priority: MessagePriority.low,
         payload: relay ? MeshMessage.relayedPresencePayload : '',
         ttl: const Duration(seconds: 45),
         maxHops: relay ? null : 1,
+        links: relay ? await _router.ownLinks() : null,
       );
 
   /// Sends an SOS with the user's position and switches to the emergency

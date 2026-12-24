@@ -24,7 +24,7 @@ import 'transport.dart';
 ///   `flutter_mesh_network/ble` channel): announces this node's network tag
 ///   and token and passes every chunk written to it up here, where frames
 ///   are reassembled per sender. Native code never parses messages.
-class BleTransport implements MeshTransport {
+class BleTransport implements MeshTransport, LinkReporting {
   BleTransport(this._config, this._codec, this._tokens)
       : _serviceGuid = Guid(_config.bleServiceUuid),
         _txGuid = Guid(_config.bleTxCharUuid);
@@ -36,6 +36,9 @@ class BleTransport implements MeshTransport {
   /// iPhone's connection parameters are negotiated slowly); a shorter limit
   /// fails them and backs the peer off.
   static const _connectTimeout = Duration(seconds: 10);
+
+  /// iPhones connect within a second or two, or not at all.
+  static const _iosConnectTimeout = Duration(seconds: 5);
 
   /// Outgoing links kept open at most.
   static const _maxLinks = 6;
@@ -67,7 +70,7 @@ class BleTransport implements MeshTransport {
   /// attempt often (GATT error 133, a peripheral still setting up), and a
   /// long back-off left chat messages waiting for minutes.
   static const _firstBackoff = Duration(seconds: 5);
-  static const _maxBackoff = Duration(minutes: 1);
+  static const _maxBackoff = Duration(minutes: 2);
 
   /// Android allows five scan starts per 30 s; beyond that scans silently
   /// return nothing for a while. Restarts are spaced out and coalesced.
@@ -192,7 +195,7 @@ class BleTransport implements MeshTransport {
   }) async {
     try {
       if (!await FlutterBluePlus.isSupported) {
-        MeshLogger.ble('BLE not supported on this device');
+        MeshLogger.error('BLE', 'Not supported on this device');
         return false;
       }
     } catch (e) {
@@ -230,8 +233,14 @@ class BleTransport implements MeshTransport {
   }
 
   @override
+  Future<Set<String>> linkedPeers() async => {
+        ..._links.keys.map((address) => _peers[address]?.token).nonNulls,
+        ..._inbound.values.nonNulls,
+      };
+
+  @override
   Future<Set<String>> broadcast(MeshMessage message,
-      {Set<String> delivered = const {}}) async {
+      {Set<String> delivered = const {}, Set<String>? only}) async {
     final now = DateTime.now();
     final targetId = message.targetId;
     final recipient = targetId == null ? null : _tokens.of(targetId);
@@ -239,7 +248,8 @@ class BleTransport implements MeshTransport {
     final route = {for (final id in message.visitedNodes) _tokens.of(id)};
     final targets = [
       for (final e in _peers.entries)
-        if (now.difference(e.value.lastSeen) < _peerTimeout &&
+        if ((only == null || only.contains(e.value.token)) &&
+            now.difference(e.value.lastSeen) < _peerTimeout &&
             !route.contains(e.value.token) &&
             !delivered.contains(e.value.key(e.key)) &&
             !_backedOff(e.key, now))
@@ -248,6 +258,7 @@ class BleTransport implements MeshTransport {
     final returnPaths = {
       for (final entry in _subscribers.entries)
         if (entry.value != null &&
+            (only == null || only.contains(entry.value)) &&
             !route.contains(entry.value) &&
             !delivered.contains(entry.value))
           entry.key: entry.value!,
@@ -256,78 +267,116 @@ class BleTransport implements MeshTransport {
 
     final frame = _codec.encode(message, now: now);
     final generation = _generation;
-    return _radio.run(
-        message.priority.index,
-        () => _withScanPaused(() async {
-              if (generation != _generation) return <String>{};
-              if (recipient != null) {
-                bool hasFreshSignal(_Peer peer) =>
-                    now.difference(peer.lastSeen) < _directSignalAge &&
-                    peer.rssi < 0;
-                final directPeer = _peers.values
-                    .where((peer) =>
-                        peer.token == recipient && hasFreshSignal(peer))
-                    .firstOrNull;
-                if (directPeer == null ||
-                    directPeer.rssi >= _minimumDirectRssi) {
-                  // A subscribed link can work even without an advertisement.
-                  final subscriber = returnPaths.entries
-                      .where((entry) =>
-                          entry.value == recipient &&
-                          _subscribers[entry.key] == recipient)
-                      .firstOrNull;
-                  if (subscriber != null) {
-                    returnPaths.remove(subscriber.key);
-                    if (await _sendToSubscriber(subscriber.key, frame)) {
-                      return {recipient};
-                    }
-                  }
-                  final address = targets.where((address) {
-                    final peer = _peers[address];
-                    return peer != null &&
-                        peer.token == recipient &&
-                        hasFreshSignal(peer) &&
-                        peer.rssi >= _minimumDirectRssi;
-                  }).firstOrNull;
-                  if (address != null && generation == _generation) {
-                    targets.remove(address);
-                    if (await _sendFrame(address, frame, generation)) {
-                      return {recipient};
-                    }
-                  }
-                }
-              }
+    final accepted = <String>{};
+    bool stale() => generation != _generation;
 
-              final accepted = <String>{};
-              for (final entry in returnPaths.entries) {
-                if (generation != _generation) break;
-                if (_subscribers[entry.key] != entry.value ||
-                    accepted.contains(entry.value)) {
-                  continue;
-                }
-                if (await _sendToSubscriber(entry.key, frame)) {
-                  accepted.add(entry.value);
-                }
-              }
-              // Open links first: those peers get the message at once and
-              // relay it while the slower new connections are made.
-              for (final address in [
-                ...targets.where(_links.containsKey),
-                ...targets.where((a) => !_links.containsKey(a)),
-              ]) {
-                if (generation != _generation) break;
-                final token = _peers[address]?.token;
-                // [delivered] grows while this runs: a peer whose relayed
-                // copy came back has the message already.
-                if (accepted.contains(token) || delivered.contains(token)) {
-                  continue;
-                }
-                if (await _sendFrame(address, frame, generation)) {
-                  accepted.add(_peers[address]?.key(address) ?? '?$address');
-                }
-              }
-              return accepted;
-            }));
+    // Every step is a radio job of its own. Connecting can take seconds and
+    // often fails: it goes behind all traffic for peers that are linked
+    // already, so one unreachable phone does not hold up the others.
+    Future<T> onRadio<T>(Future<T> Function() job, {bool connecting = false}) =>
+        _radio.run(
+            connecting && message.priority != MessagePriority.critical
+                ? message.priority.index - MessagePriority.values.length
+                : message.priority.index,
+            () => _withScanPaused(job));
+
+    Future<bool> connectAndSend(String address) => onRadio(() async {
+          final token = _peers[address]?.token;
+          // Things change while this waits: another message may have found
+          // the peer unreachable, and [delivered] grows when a relayed copy
+          // comes back.
+          if (stale() ||
+              _backedOff(address, DateTime.now()) ||
+              accepted.contains(token) ||
+              delivered.contains(token)) {
+            return false;
+          }
+          return _sendFrame(address, frame, generation);
+        }, connecting: true);
+
+    if (recipient != null) {
+      bool hasFreshSignal(_Peer peer) =>
+          now.difference(peer.lastSeen) < _directSignalAge && peer.rssi < 0;
+      final directPeer = _peers.values
+          .where((peer) => peer.token == recipient && hasFreshSignal(peer))
+          .firstOrNull;
+      if (directPeer == null || directPeer.rssi >= _minimumDirectRssi) {
+        final address = targets.where((address) {
+          final peer = _peers[address];
+          return peer != null &&
+              peer.token == recipient &&
+              hasFreshSignal(peer) &&
+              peer.rssi >= _minimumDirectRssi;
+        }).firstOrNull;
+        final linked = address != null && _links.containsKey(address);
+        // A subscribed link can work even without an advertisement.
+        final subscriber = returnPaths.entries
+            .where((entry) => entry.value == recipient)
+            .firstOrNull;
+        if (subscriber != null || linked) {
+          final reached = await onRadio(() async {
+            if (stale()) return false;
+            if (subscriber != null &&
+                _subscribers[subscriber.key] == recipient) {
+              returnPaths.remove(subscriber.key);
+              if (await _sendToSubscriber(subscriber.key, frame)) return true;
+            }
+            if (!linked || stale()) return false;
+            targets.remove(address);
+            return _sendFrame(address, frame, generation);
+          });
+          if (reached) return {recipient};
+        }
+        // Worth waiting for a new link only when the last one did not fail;
+        // otherwise the relays go first.
+        if (address != null &&
+            targets.contains(address) &&
+            !_backoff.containsKey(address)) {
+          targets.remove(address);
+          if (await connectAndSend(address)) return {recipient};
+        }
+      }
+    }
+
+    // Open links first: those peers get the message at once and relay it
+    // while the slower new connections are made.
+    final linked = targets.where(_links.containsKey).toList();
+    if (returnPaths.isNotEmpty || linked.isNotEmpty) {
+      await onRadio(() async {
+        for (final entry in returnPaths.entries) {
+          if (stale()) return;
+          if (_subscribers[entry.key] != entry.value ||
+              accepted.contains(entry.value)) {
+            continue;
+          }
+          if (await _sendToSubscriber(entry.key, frame)) {
+            accepted.add(entry.value);
+          }
+        }
+        for (final address in linked) {
+          if (stale()) return;
+          final token = _peers[address]?.token;
+          if (accepted.contains(token) || delivered.contains(token)) continue;
+          // Lost its link meanwhile: connecting is for the second round.
+          if (!_links.containsKey(address)) continue;
+          targets.remove(address);
+          if (await _sendFrame(address, frame, generation)) {
+            accepted.add(_peers[address]?.key(address) ?? '?$address');
+          }
+        }
+      });
+    }
+    // Peers that failed before are tried last.
+    for (final address in [
+      ...targets.where((a) => !_backoff.containsKey(a)),
+      ...targets.where(_backoff.containsKey),
+    ]) {
+      if (stale()) break;
+      if (await connectAndSend(address)) {
+        accepted.add(_peers[address]?.key(address) ?? '?$address');
+      }
+    }
+    return accepted;
   }
 
   @override
@@ -439,6 +488,8 @@ class BleTransport implements MeshTransport {
   Future<bool> _scanNow() async {
     // Radio work in progress: its finally re-arms discovery.
     if (!_wantScan || _radioBusy > 0) return _scanning;
+    // Started again once Bluetooth is back on.
+    if (_adapterState == BluetoothAdapterState.off) return false;
     final generation = _generation;
     _lastScanStart = DateTime.now();
     try {
@@ -625,11 +676,22 @@ class BleTransport implements MeshTransport {
       if (failed != null && failed.fastWrite && failed.device.isConnected) {
         _slowPeers.add(address);
       }
-      MeshLogger.error('BLE', 'Write failed (${e.runtimeType})');
+      MeshLogger.failure(
+          'Bluetooth',
+          '${failed == null ? 'Could not connect' : 'Could not send a message'}'
+              ' (${_reason(e)})',
+          peer: _peers[address]?.token);
       await _closeLink(address);
       return false;
     }
   }
+
+  static String _reason(Object e) => switch (e) {
+        FlutterBluePlusException() =>
+          '${e.description ?? 'unknown'}, code ${e.code}',
+        StateError() => e.message,
+        _ => '${e.runtimeType}',
+      };
 
   /// Opens a GATT link and keeps it: reconnecting per message costs
   /// seconds, which an SOS or a siren-stop cannot afford.
@@ -716,12 +778,18 @@ class BleTransport implements MeshTransport {
     // flutter_blue_plus negotiates the MTU right after connecting (Android);
     // iOS reports the negotiated value itself.
     Future<void> connect() => device.connect(
-        license: License.nonprofit, timeout: _connectTimeout, mtu: 247);
+        license: License.nonprofit,
+        timeout: defaultTargetPlatform == TargetPlatform.iOS
+            ? _iosConnectTimeout
+            : _connectTimeout,
+        mtu: 247);
     final elapsed = Stopwatch()..start();
     try {
       await connect();
     } catch (_) {
-      // Possibly out of slots, taken by something not counted here.
+      // Possibly out of slots, taken by something not counted here. A peer
+      // that failed before is the problem itself: it costs no more links.
+      if (_backoff.containsKey(device.remoteId.str)) rethrow;
       if (_links.length + _extraInbound < 3 || _links.isEmpty) rethrow;
       await _closeOldestLink();
       if (elapsed.elapsed > _refusalTime || generation != _generation) rethrow;
@@ -771,7 +839,7 @@ class BleTransport implements MeshTransport {
         'localName': _tokens.advertisedName(userId),
         'logging': MeshLogger.enabled,
       });
-      if (ok != true) MeshLogger.ble('Peripheral could not start');
+      if (ok != true) MeshLogger.error('BLE', 'Could not become visible to other devices');
     } on MissingPluginException {
       MeshLogger.ble('BLE peripheral not available on this platform');
     } catch (e) {
@@ -832,6 +900,10 @@ class BleTransport implements MeshTransport {
           _subscribers.remove(args['deviceId']);
           _inbound.remove(args['deviceId']);
         }
+      case 'onLog':
+        if (args case {'message': final String message}) {
+          MeshLogger.failure('Bluetooth', message);
+        }
       case 'onPeripheralState':
         if (args is! Map) return;
         _advertising = args['advertising'] == true;
@@ -848,9 +920,15 @@ class BleTransport implements MeshTransport {
     for (final body in reader.add(chunk)) {
       final message = _codec.decode(body);
       if (message == null) {
-        MeshLogger.ble('Rejected a frame (${body.length} B)');
+        MeshLogger.failure('Bluetooth',
+            'Could not read a received message (different app version or key?)');
       } else if (!_messages.isClosed) {
         final hop = message.lastHop;
+        // Heard from it: it is reachable after all.
+        if (hop != null && _backoff.isNotEmpty) {
+          final token = _tokens.of(hop);
+          _backoff.removeWhere((address, _) => _peers[address]?.token == token);
+        }
         if (hop != null && _inbound.containsKey(device)) {
           _inbound[device] = _tokens.of(hop);
         }

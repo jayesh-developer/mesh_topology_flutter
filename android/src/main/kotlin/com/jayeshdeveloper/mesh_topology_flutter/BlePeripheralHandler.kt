@@ -222,7 +222,7 @@ class BlePeripheralHandler(private val context: Context) {
 
         override fun onStartFailure(errorCode: Int) {
             advertising = false
-            log("Advertising failed ($errorCode)")
+            fail("Could not become visible over Bluetooth (code $errorCode)")
             reportState()
         }
     }
@@ -234,7 +234,7 @@ class BlePeripheralHandler(private val context: Context) {
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     startAdvertising()
                 } else {
-                    log("Service could not be added ($status)")
+                    fail("Bluetooth service failed (code $status)")
                     stop()
                 }
             }
@@ -310,6 +310,12 @@ class BlePeripheralHandler(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+
+    /** Reported to Dart for the app's log screen. */
+    private fun fail(message: String) {
+        log(message)
+        main.post { channel?.invokeMethod("onLog", mapOf("message" to message)) }
+    }
 
     private fun log(message: String) {
         if (logging) Log.d(TAG, message)

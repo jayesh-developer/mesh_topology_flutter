@@ -20,6 +20,9 @@ final class _SlottedRadio extends FlutterBluePlusPlatform {
     inbound = refused = connects = 0;
     open.clear();
     writes.clear();
+    chunks.clear();
+    dead.clear();
+    hanging.clear();
   }
 
   final scans = StreamController<BmScanResponse>.broadcast();
@@ -29,8 +32,23 @@ final class _SlottedRadio extends FlutterBluePlusPlatform {
 
   final open = <String>{};
   final writes = <String>[];
+
+  /// Chunks written, by address.
+  final chunks = <String, int>{};
   int refused = 0;
   int connects = 0;
+
+  /// Connecting to these fails at once.
+  final dead = <String>{};
+
+  /// Connecting to these hangs until [release].
+  final hanging = <String>{};
+  void release() {
+    for (final id in hanging.toList()) {
+      _state(DeviceIdentifier(id), BmConnectionStateEnum.disconnected);
+    }
+    hanging.clear();
+  }
 
   @override
   Stream<BmScanResponse> get onScanResponse => scans.stream;
@@ -64,7 +82,9 @@ final class _SlottedRadio extends FlutterBluePlusPlatform {
   @override
   Future<bool> connect(BmConnectRequest request) async {
     connects++;
-    final free = open.length + inbound < slots;
+    if (hanging.contains(request.remoteId.str)) return true;
+    final free = !dead.contains(request.remoteId.str) &&
+        open.length + inbound < slots;
     if (free) {
       open.add(request.remoteId.str);
     } else {
@@ -128,6 +148,7 @@ final class _SlottedRadio extends FlutterBluePlusPlatform {
 
   @override
   Future<bool> writeCharacteristic(BmWriteCharacteristicRequest request) async {
+    chunks.update(request.remoteId.str, (n) => n + 1, ifAbsent: () => 1);
     if (writes.isEmpty || writes.last != request.remoteId.str) {
       writes.add(request.remoteId.str);
     }
@@ -243,5 +264,40 @@ void main() {
     await transport.broadcast(text('me'));
 
     expect(radio.writes.take(linked.length).toSet(), linked);
+  });
+
+  test('a phone that does not answer holds up nobody with an open link',
+      () async {
+    final (transport, radio) = await start('d', 4);
+    radio.dead.add('d-3');
+    await transport.broadcast(text('me'));
+    // The first failure may cost one link, in case the radio was full; the
+    // next message opens it again.
+    await transport.broadcast(text('me'));
+    expect(radio.open, {'d-0', 'd-1', 'd-2'});
+    // Its first back-off passes; it still does not answer.
+    await Future<void>.delayed(const Duration(milliseconds: 5100));
+    radio.hanging.add('d-3');
+    final linked = {...radio.open};
+    final before = radio.connects;
+    radio.chunks.clear();
+    await transport.broadcast(text('me'), delivered: {tokens.of('peer3')});
+    final perMessage = {...radio.chunks};
+    radio.chunks.clear();
+
+    // Three messages at once, before the dead phone's connection gives up.
+    final first = transport.broadcast(text('me'));
+    final second = transport.broadcast(text('me'));
+    final third = transport.broadcast(text('me'));
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(radio.connects, before + 1, reason: 'the connection is hanging');
+    expect(radio.chunks, {for (final id in linked) id: 3 * perMessage[id]!},
+        reason: 'all three went to all links');
+
+    radio.release();
+    await Future.wait([first, second, third]);
+    expect(radio.connects, before + 1,
+        reason: 'the others do not try the failed phone again right away');
+    expect(radio.open, linked, reason: 'no working link was given up');
   });
 }

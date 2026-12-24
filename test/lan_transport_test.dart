@@ -156,7 +156,7 @@ void main() {
     for (final (strategy, expected) in [
       (
         TransportStrategy.balanced,
-        [TransportType.lan, TransportType.ble, TransportType.nearby]
+        [TransportType.lan, TransportType.nearby, TransportType.ble]
       ),
       (TransportStrategy.lowPower, [TransportType.lan, TransportType.ble]),
     ]) {

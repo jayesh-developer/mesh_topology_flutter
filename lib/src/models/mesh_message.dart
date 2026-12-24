@@ -7,9 +7,10 @@ import 'parse_helpers.dart';
 
 /// An immutable message that travels through the mesh network.
 ///
-/// Messages are routed by controlled flooding: every node that receives a
-/// message hands it to its own neighbours, incrementing [hopCount] and
-/// appending its id to [visitedNodes]. Duplicates are dropped by [id].
+/// Direct messages take the best known path; the rest is routed by controlled
+/// flooding: every node that receives a message hands it to its neighbours.
+/// Each hop increments [hopCount] and appends the node's id to
+/// [visitedNodes]. Duplicates are dropped by [id].
 @immutable
 class MeshMessage {
   /// Unique identifier for this message.
@@ -23,8 +24,8 @@ class MeshMessage {
 
   /// Optional recipient node id; `null` means broadcast.
   ///
-  /// Directed messages still travel by flooding (relays must carry them),
-  /// but only the recipient's [MeshNetwork.onMessage] reports them. Without
+  /// Relays may have to carry directed messages (over the best known path, or
+  /// by flooding without one), but only the recipient's [MeshNetwork.onMessage] reports them. Without
   /// a network key relays can read them, so do not treat them as private.
   final String? targetId;
 
@@ -66,6 +67,15 @@ class MeshMessage {
   /// Ids of nodes that have already processed this copy, sender first.
   final List<String> visitedNodes;
 
+  /// The sender's own direct links by transport (user ids), carried by
+  /// presence announcements so every device can draw the whole mesh. Not
+  /// stored. `null` when the sender does not report them.
+  final Map<TransportType, List<String>>? links;
+
+  /// 0 for the first sending; higher for each resend of the same message
+  /// (see `MeshNetwork.resend`), which relays forward once more. Not stored.
+  final int attempt;
+
   const MeshMessage({
     required this.id,
     required this.senderId,
@@ -81,6 +91,8 @@ class MeshMessage {
     required this.createdAt,
     required this.expiresAt,
     this.visitedNodes = const [],
+    this.links,
+    this.attempt = 0,
   });
 
   // ---------------------------------------------------------------------------
@@ -133,6 +145,26 @@ class MeshMessage {
         createdAt: createdAt,
         expiresAt: expiresAt,
         visitedNodes: [...visitedNodes, nodeId],
+        links: links,
+        attempt: attempt,
+      );
+
+  /// The same message on its way again from its sender, as [attempt].
+  MeshMessage resent(int attempt) => MeshMessage(
+        id: id,
+        senderId: senderId,
+        senderName: senderName,
+        targetId: targetId,
+        type: type,
+        priority: priority,
+        payload: payload,
+        latitude: latitude,
+        longitude: longitude,
+        maxHops: maxHops,
+        createdAt: createdAt,
+        expiresAt: expiresAt,
+        visitedNodes: [senderId],
+        attempt: attempt,
       );
 
   // ---------------------------------------------------------------------------
@@ -215,6 +247,9 @@ class MeshMessage {
         'at': createdAt.millisecondsSinceEpoch,
         'ttl': expiresAt.difference(now).inMilliseconds,
         'via': visitedNodes,
+        if (attempt > 0) 'try': attempt,
+        if (links case final links?)
+          'links': {for (final e in links.entries) e.key.name: e.value},
       };
 
   /// Parses and validates a message received from another device.
@@ -318,8 +353,27 @@ class MeshMessage {
       createdAt: createdAt,
       expiresAt: byLifetime.isBefore(byAge) ? byLifetime : byAge,
       visitedNodes: List.unmodifiable(visited),
+      links: _parseLinks(json['links']),
+      attempt: switch (json['try']) { final int n when n > 0 => n, _ => 0 },
     );
   }
+
+  /// Links only feed a diagram: anything malformed is left out instead of
+  /// rejecting the message.
+  static Map<TransportType, List<String>>? _parseLinks(Object? raw) {
+    if (raw is! Map) return null;
+    return {
+      for (final type in TransportType.values)
+        if (raw[type.name] case final List<dynamic> ids)
+          type: [
+            for (final id in ids.take(maxLinksPerTransport))
+              if (id is String && id.isNotEmpty && id.length <= _maxIdLength) id,
+          ],
+    };
+  }
+
+  /// Most links one device reports per transport.
+  static const maxLinksPerTransport = 32;
 
   /// Absolute ceiling for a sender's hop limit on the wire.
   static const maxHopsCap = 64;

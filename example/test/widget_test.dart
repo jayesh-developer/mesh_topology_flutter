@@ -220,4 +220,34 @@ void main() {
     expect(find.text('Share my location'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('an undelivered message can be sent again', (tester) async {
+    var retries = 0;
+    final now = DateTime.now();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: MessageBubble(
+            message: MeshMessage(
+              id: 'x',
+              senderId: 'me',
+              senderName: 'Me',
+              targetId: 'you',
+              type: MessageType.text,
+              priority: MessagePriority.normal,
+              payload: 'Hello',
+              createdAt: now,
+              expiresAt: now.add(const Duration(hours: 1)),
+            ),
+            mine: true,
+            showSender: false,
+            notDelivered: true,
+            onRetry: () => retries++,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Not delivered · Tap to retry'));
+    expect(retries, 1);
+  });
 }

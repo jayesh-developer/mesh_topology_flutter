@@ -4,6 +4,7 @@ import 'dart:math';
 import '../config.dart';
 import '../logger.dart';
 import '../models/enums.dart';
+import '../models/mesh_link.dart';
 import '../models/mesh_message.dart';
 import '../models/mesh_node.dart';
 import '../protocol/peer_token.dart';
@@ -11,6 +12,7 @@ import '../storage/mesh_store.dart';
 import '../transport/transport.dart';
 import '../transport/transport_selector.dart';
 import 'seen_ids.dart';
+import 'shortest_path.dart';
 
 /// A message this node keeps offering to peers until it expires, with the
 /// transport keys that already accepted it.
@@ -19,6 +21,10 @@ class _Pending {
 
   final MeshMessage message;
   final delivered = <String>{};
+
+  /// When it was handed to the next device of its best path. For a while it
+  /// is then left to that path before every other peer is offered it too.
+  DateTime? routedAt;
 
   /// Whether a peer whose identity is known accepted it. Keys starting with
   /// `?` are peers a transport could not identify (see
@@ -102,6 +108,26 @@ class MeshRouter {
   final _tokenOwners = <String, String>{};
   final _neighbours = <String, DateTime>{};
   final _routes = <String, ({int relays, DateTime seen})>{};
+
+  /// What each device last said about its own links.
+  final _linkReports =
+      <String, ({Map<TransportType, List<String>> links, DateTime at})>{};
+
+  /// How long a message sent along its best path is left to it, before it is
+  /// offered to everyone. A relay waits longer: the sender notices first.
+  static const _senderHold = Duration(seconds: 10);
+  static const _relayHold = Duration(seconds: 45);
+
+  /// The highest attempt seen of messages that were sent more than once.
+  final _attempts = <String, int>{};
+
+  final _resentStream = StreamController<MeshMessage>.broadcast();
+
+  /// Repeats of messages addressed to this node that it already reported.
+  Stream<MeshMessage> get resent => _resentStream.stream;
+
+  /// Two heartbeats and some slack: a device that stopped reporting left.
+  static const _linkReportAge = Duration(seconds: 75);
   final _signals = <String, ({int rssi, DateTime seen})>{};
 
   /// Newest SOS or cancel per sender, by the sender's clock: a late copy of
@@ -167,6 +193,57 @@ class MeshRouter {
               : null,
       rssi: rssi,
     );
+  }
+
+  /// The user behind a transport's peer [key] (a user id or BLE token).
+  String? userIdOf(String key) {
+    if (_nodes.containsKey(key) || key == _userId) return key;
+    final owner = _tokenOwners[key];
+    if (owner != null) return owner;
+    for (final id in _nodes.keys) {
+      if (_tokens.of(id) == key) return id;
+    }
+    return null;
+  }
+
+  /// This device's links right now, by transport. Peers that have not said
+  /// who they are yet are left out.
+  Future<Map<TransportType, List<String>>> ownLinks() async => {
+        for (final t in _transports)
+          if (t is LinkReporting && t.isActive)
+            t.type: (await (t as LinkReporting).linkedPeers())
+                .map(userIdOf)
+                .nonNulls
+                .toSet()
+                .where((id) => id != _userId)
+                .take(MeshMessage.maxLinksPerTransport)
+                .toList(),
+      };
+
+  /// Every link in the mesh: this device's own, and what the others last
+  /// reported. Either end's word is enough.
+  Future<List<MeshLink>> topology() async {
+    final me = _userId;
+    if (me == null || !_running) return const [];
+    final own = await ownLinks();
+    final oldest = _now().subtract(_linkReportAge);
+    _linkReports.removeWhere((_, r) => r.at.isBefore(oldest));
+    final merged = <(String, String), Set<TransportType>>{};
+    void add(String from, Map<TransportType, List<String>> links) {
+      for (final MapEntry(key: transport, value: ids) in links.entries) {
+        for (final to in ids) {
+          if (to == from) continue;
+          final pair = from.compareTo(to) < 0 ? (from, to) : (to, from);
+          (merged[pair] ??= {}).add(transport);
+        }
+      }
+    }
+
+    add(me, own);
+    _linkReports.forEach((id, report) => add(id, report.links));
+    return [
+      for (final e in merged.entries) MeshLink(e.key.$1, e.key.$2, e.value),
+    ];
   }
 
   /// Peers in direct radio range right now, identified or not.
@@ -244,6 +321,7 @@ class MeshRouter {
     _neighbours.clear();
     _signals.clear();
     _routes.clear();
+    _linkReports.clear();
     MeshLogger.mesh('Router stopped');
   }
 
@@ -253,6 +331,7 @@ class MeshRouter {
     _disposed = true;
     await _messageStream.close();
     await _nodeStream.close();
+    await _resentStream.close();
     await _neighborStream.close();
   }
 
@@ -296,6 +375,7 @@ class MeshRouter {
     double? longitude,
     int? maxHops,
     bool waitForTransport = true,
+    Map<TransportType, List<String>>? links,
   }) async {
     final userId = _userId;
     if (!_running || userId == null) {
@@ -320,6 +400,7 @@ class MeshRouter {
       createdAt: now,
       expiresAt: now.add(ttl),
       visitedNodes: [userId],
+      links: links,
     );
     _seen.add(message.id, now.add(_config.maxAge), now: now);
     if (message.type != MessageType.sharedPosition) await _persist(message);
@@ -397,9 +478,14 @@ class MeshRouter {
     // frame cannot be replayed into a node that merely forgot it.
     if (!_seen.add(message.id, message.createdAt.add(_config.maxAge),
         now: now)) {
-      _markHeldBy(message);
+      if (message.attempt > (_attempts[message.id] ?? 0)) {
+        await _onResent(message, now);
+      } else {
+        _markHeldBy(message);
+      }
       return;
     }
+    if (message.attempt > 0) _rememberAttempt(message);
     if (message.isExpiredAt(now)) return;
     if (message.senderId == userId || message.hasVisited(userId)) return;
 
@@ -411,6 +497,7 @@ class MeshRouter {
 
     _learnRoute(message);
     _updateSender(message, now);
+    _learnLinks(message, now);
     if (message.isBroadcast || message.targetId == userId) _emit(message);
 
     // Delivered whatever the hop count; relayed only within this node's limit.
@@ -423,11 +510,69 @@ class MeshRouter {
     MeshLogger.mesh('Received ${message.type.name} (hop ${message.hopCount})');
   }
 
+  /// The sender tries again: its first copy may have died with a link, so
+  /// this node passes the message on once more, to everyone.
+  Future<void> _onResent(MeshMessage message, DateTime now) async {
+    final userId = _userId;
+    if (userId == null ||
+        message.isExpiredAt(now) ||
+        message.senderId == userId ||
+        message.hasVisited(userId)) {
+      return;
+    }
+    _rememberAttempt(message);
+    _learnRoute(message);
+    final forMe = message.targetId == userId;
+    if ((forMe || message.isBroadcast) && !_resentStream.isClosed) {
+      _resentStream.add(message);
+    }
+    if (!forMe && message.hopCount < min(message.maxHops, _config.maxHops)) {
+      await _deliver(message.forwarded(userId));
+    }
+  }
+
+  void _rememberAttempt(MeshMessage message) {
+    _attempts.remove(message.id);
+    while (_attempts.length >= 2048) {
+      _attempts.remove(_attempts.keys.first);
+    }
+    _attempts[message.id] = message.attempt;
+  }
+
+  /// Sends an unconfirmed [message] of this node again, over every path.
+  /// Returns `false` when it is not one, or has expired.
+  Future<bool> resend(MeshMessage message) async {
+    final now = _now();
+    if (!_running ||
+        message.senderId != _userId ||
+        message.isExpiredAt(now)) {
+      return false;
+    }
+    // Seconds since creation: keeps growing across restarts of the app.
+    final attempt = max((_attempts[message.id] ?? 0) + 1,
+        now.difference(message.createdAt).inSeconds);
+    final again = message.resent(attempt);
+    _rememberAttempt(again);
+    MeshLogger.mesh('Sending a message again over every path');
+    await _deliver(again);
+    return true;
+  }
+
+  /// Stops offering messages whose recipient confirmed them.
+  void confirmDelivered(Iterable<String> ids) {
+    final confirmed = ids.toSet();
+    _queue.removeWhere((p) => confirmed.contains(p.message.id));
+    _updateUrgency();
+  }
+
   /// Another copy came back: everyone it travelled through has the message
   /// and need not be offered it. In a crowd this saves most of the airtime.
   void _markHeldBy(MeshMessage copy) {
     for (final pending in {..._offering, ..._queue}) {
-      if (pending.message.id != copy.id) continue;
+      if (pending.message.id != copy.id ||
+          copy.attempt < pending.message.attempt) {
+        continue;
+      }
       for (final id in copy.visitedNodes) {
         if (id != _userId) pending.delivered.addAll([id, _tokens.of(id)]);
       }
@@ -450,6 +595,20 @@ class MeshRouter {
         (existing == null || signal.seen.isAfter(existing.seen))) {
       _signals[hop] = signal;
     }
+  }
+
+  void _learnLinks(MeshMessage message, DateTime now) {
+    final links = message.links;
+    if (links == null || message.type != MessageType.presence) return;
+    // Dated by its creation, like presence itself; a clock that runs ahead
+    // must not keep links alive.
+    final at = message.createdAt.isAfter(now) || message.hopCount == 0
+        ? now
+        : message.createdAt;
+    final previous = _linkReports[message.senderId];
+    if (previous != null && previous.at.isAfter(at)) return;
+    if (_linkReports.length >= 1024) _linkReports.clear();
+    _linkReports[message.senderId] = (links: links, at: at);
   }
 
   void _updateSender(MeshMessage message, DateTime now) {
@@ -607,7 +766,68 @@ class MeshRouter {
     }
   }
 
+  bool _isHeld(_Pending pending) {
+    final at = pending.routedAt;
+    if (at == null) return false;
+    final hold =
+        pending.message.senderId == _userId ? _senderHold : _relayHold;
+    return _now().difference(at) < hold;
+  }
+
+  /// Hands a direct message to the next device of its best path only.
+  /// Returns `false` when that is not possible: then everyone gets it.
+  Future<bool> _offerAlongPath(_Pending pending) async {
+    final message = pending.message;
+    final me = _userId, target = message.targetId;
+    // Urgent and repeated messages take every road at once.
+    if (me == null ||
+        target == null ||
+        pending.routedAt != null ||
+        message.attempt > 0 ||
+        message.priority == MessagePriority.critical) {
+      return false;
+    }
+    final links = await topology();
+    final path = shortestPath(links,
+        from: me,
+        to: target,
+        avoid: {...message.visitedNodes}..remove(me));
+    if (path == null || path.length < 2) return false;
+    final hop = path[1];
+    final keys = {hop, _tokens.of(hop)};
+    if (pending.delivered.any(keys.contains)) return false;
+    final over = links
+        .firstWhere((l) => l.touches(me) && l.touches(hop))
+        .transports
+        .toList()
+      // Wi-Fi before Bluetooth.
+      ..sort((a, b) => linkCost({a}).compareTo(linkCost({b})));
+    for (final type in over) {
+      for (final t in _transports) {
+        if (t.type != type || !t.isActive || t is! LinkReporting) continue;
+        try {
+          final accepted = await (t as LinkReporting).broadcast(message,
+              delivered: pending.delivered, only: keys);
+          if (accepted.isEmpty) continue;
+          pending.delivered.addAll(accepted);
+          pending.routedAt = _now();
+          MeshLogger.mesh('Sent a direct message along the best path '
+              '(${path.length - 1} ${path.length == 2 ? 'hop' : 'hops'}, '
+              '${type == TransportType.ble ? 'Bluetooth' : 'Wi-Fi'})');
+          return true;
+        } catch (e) {
+          MeshLogger.error(
+              'Router', 'Best path failed on ${type.name} (${e.runtimeType})');
+        }
+      }
+    }
+    return false;
+  }
+
   Future<void> _offerToTransports(_Pending pending) async {
+    if (_isHeld(pending)) return;
+    // Broadcasts go out at once: only direct messages have a best path.
+    if (!pending.message.isBroadcast && await _offerAlongPath(pending)) return;
     final running = {
       for (final t in _transports)
         if (t.isActive) t.type,
@@ -647,7 +867,10 @@ class MeshRouter {
     }
     final existing =
         _queue.where((p) => p.message.id == pending.message.id).firstOrNull;
-    if (existing != null) {
+    if (existing != null &&
+        existing.message.attempt < pending.message.attempt) {
+      _queue.remove(existing);
+    } else if (existing != null) {
       existing.delivered.addAll(pending.delivered);
       return;
     }
@@ -659,7 +882,7 @@ class MeshRouter {
     for (var i = 1; i < _queue.length; i++) {
       if (_dropRank(_queue[i]) < _dropRank(_queue[worst])) worst = i;
     }
-    MeshLogger.mesh('Queue full: dropping ${_queue[worst].message.type.name}');
+    MeshLogger.error('Mesh', 'Too many waiting messages: dropping ${_queue[worst].message.type.name}');
     _queue.removeAt(worst);
   }
 
@@ -708,7 +931,8 @@ class MeshRouter {
         _flushAgain = false;
         final now = _now();
         _queue.removeWhere((p) => p.message.isExpiredAt(now));
-        final batch = [..._queue]..sort(_offerOrder);
+        final batch = _queue.where((p) => !_isHeld(p)).toList()
+          ..sort(_offerOrder);
         for (final p in batch.take(_offerBudget)) {
           if (!_running) break;
           await _offer(p);

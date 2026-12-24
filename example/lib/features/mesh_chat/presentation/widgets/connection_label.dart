@@ -8,7 +8,7 @@ String connectionLabel(int? relays, int? rssi, TransportType? via) {
   }
   if (via == TransportType.lan) return 'Direct · Wi-Fi';
   if (via == TransportType.nearby) return 'Direct · Nearby';
-  if (rssi == null) return 'Direct · Bluetooth';
+  if (rssi == null) return 'Direct';
   final strength = rssi >= -60
       ? 'strong signal'
       : rssi >= -78

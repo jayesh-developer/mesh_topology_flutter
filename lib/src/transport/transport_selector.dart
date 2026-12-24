@@ -17,8 +17,8 @@ class TransportSelector {
 
   static const _criticalBattery = 0.15;
 
-  /// Returns the transports to use for [message]: LAN first, then BLE. A
-  /// peer reached over Wi-Fi in milliseconds is skipped on the slow radio.
+  /// Returns the transports to use for [message]: Wi-Fi first, then
+  /// BLE, whose slow or failing connections must not hold up the fast copy.
   List<TransportType> select({
     required MeshMessage message,
     required TransportStrategy strategy,
@@ -27,8 +27,8 @@ class TransportSelector {
   }) {
     final all = [
       if (running.contains(TransportType.lan)) TransportType.lan,
-      for (final t in TransportType.values)
-        if (t != TransportType.lan && running.contains(t)) t,
+      if (running.contains(TransportType.nearby)) TransportType.nearby,
+      if (running.contains(TransportType.ble)) TransportType.ble,
     ];
     final urgent = strategy == TransportStrategy.emergency ||
         message.priority == MessagePriority.critical;

@@ -61,6 +61,8 @@ and goes out as soon as someone comes near — until it expires.
 |---|---|
 | 📶 **Multi-hop relay** | Up to 10 hops by default (configurable 1–32). |
 | 🔐 **Sealed traffic** | With a 32-byte `networkKey`, every frame is AES-256-GCM encrypted and authenticated. |
+| 🧭 **Best path** | Direct messages follow the cheapest route (Dijkstra, Wi-Fi before Bluetooth) and fall back to flooding. |
+| 🔁 **Resend** | Send an unconfirmed message again; the recipient never sees it twice. |
 | 📦 **Store-and-forward** | Undelivered messages wait and are offered to every new phone in range until they expire. |
 | 🤝 **Android ⇄ iOS** | Both phones scan, advertise and accept connections. |
 | 🕵️ **Nothing personal on air** | Bluetooth advertisements carry only a network tag and a keyed token — never names or ids. |
@@ -72,7 +74,7 @@ and goes out as soon as someone comes near — until it expires.
 
 ```yaml
 dependencies:
-  mesh_topology_flutter: ^1.0.0
+  mesh_topology_flutter: ^1.2.0
 ```
 
 ```dart
@@ -86,6 +88,8 @@ devices** — emulators and simulators have none.
 
 ### Android
 
+Set `minSdk = 26` in `android/app/build.gradle.kts`.
+
 The plugin already declares `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT` and
 `WAKE_LOCK`. Add these to `android/app/src/main/AndroidManifest.xml`:
 
@@ -96,9 +100,13 @@ The plugin already declares `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT` and
 <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
     android:usesPermissionFlags="neverForLocation" />
 
-<!-- Only if you enable TransportType.nearby (Wi-Fi Aware) -->
+<!-- Only if you enable TransportType.nearby. Also raise maxSdkVersion of
+     ACCESS_FINE_LOCATION above to 32: Android 12 needs it for this. -->
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32" />
 <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
     android:usesPermissionFlags="neverForLocation" />
+<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+<uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 <uses-feature android:name="android.hardware.wifi.aware" android:required="false" />
 ```
 
@@ -144,6 +152,9 @@ Add to `ios/Runner/Info.plist`:
 </array>
 ```
 
+`my-app` must be the `serviceName` in your `MeshConfig`; with another name
+iOS finds nobody over Wi-Fi.
+
 No extra capability or entitlement is needed in Xcode. iOS asks for
 Bluetooth permission the first time the mesh starts.
 
@@ -180,6 +191,23 @@ Future<void> main() async {
   await mesh.sendText('Hello everyone');            // broadcast
   await mesh.sendText('Hi Bob', targetId: 'user-7'); // only Bob sees it
 }
+```
+
+### A complete chat to copy
+
+[`example/lib/quick_start/mesh_client.dart`](example/lib/quick_start/mesh_client.dart)
+adds "delivered" confirmations and automatic retry to the above, in one
+file. [`quick_start.dart`](example/lib/quick_start.dart) is a one-screen chat
+on top of it: `cd example && flutter run -t lib/quick_start.dart`.
+
+```dart
+final chat = MeshClient.create(serviceName: 'my-app', networkKey: key);
+chat.incoming.listen((m) => print('${m.senderName}: ${m.payload}'));
+chat.status.listen((s) => print('${s.$1}: ${s.$2.name}')); // sending, delivered, failed
+
+if (!await chat.start(userId: 'user-42', userName: 'Alice')) return; // no permission
+await chat.sendTo('user-7', 'Hi Bob');
+await chat.sendToAll('Hello everyone');
 ```
 
 ## Step-by-step guide
@@ -291,6 +319,33 @@ mesh.onMessage.where((m) => m.type == MessageType.command).listen((m) {
 });
 ```
 
+### Send again until confirmed
+
+A phone can take a message and walk away with it. Keep what `sendText`
+returned, and send it again if no receipt comes back:
+
+```dart
+final sent = await mesh.sendText('Hi Bob', targetId: bobId);
+// No receipt after a while: same message, every path. false = expired.
+await mesh.resend(sent);
+// Receipt arrived: stop offering it.
+mesh.confirmDelivered([sent.id]);
+
+// Recipient: a repeat means our receipt got lost, so send it once more.
+mesh.onResent.listen(sendReceipt);
+```
+
+### Show the mesh and the best path
+
+```dart
+final links = await mesh.topology();
+final path = shortestPath(links, from: mesh.userId!, to: bobId); // null = none known
+```
+
+Phones report their links in `announcePresence(relay: true)`, and a report
+expires after 75 seconds: announce every 30 seconds, or there is no path to
+calculate and direct messages are flooded.
+
 ### Keep your own message format
 
 `payload` is any string up to `maxPayloadBytes` (16 KiB default). Put JSON
@@ -301,7 +356,8 @@ receive.
 
 `TransportType.nearby` uses Wi-Fi Aware on Android by default. With
 `nearbyConnections: true` in `MeshConfig` it uses Google Nearby Connections,
-which most phones with Google Play services support. Add the library to the app:
+which most phones with Google Play services support. Add the library to
+`android/app/build.gradle.kts`, or Android phones link over Bluetooth only:
 
 ```kotlin
 dependencies { implementation("com.google.android.gms:play-services-nearby:19.5.1") }
@@ -369,6 +425,7 @@ await mesh.broadcastLocation(latitude: 51.5, longitude: -0.12); // 3 hops
 | `dispose()` | Releases everything. |
 | `updateUserName(name)` | Changes the display name while running. |
 | `refreshDiscovery()` | Re-arms scanning (call on app resume). |
+| `reconnect()` | Restarts every link; waiting messages are kept. |
 
 ### Sending
 
@@ -376,6 +433,8 @@ await mesh.broadcastLocation(latitude: 51.5, longitude: -0.12); // 3 hops
 |---|---|
 | `sendText(text, {targetId, waitForTransport})` | Chat message to everyone or one user. |
 | `sendCommand(payload, {targetId, priority, waitForTransport})` | App-defined data (receipts, typing…). Lives `commandTtl`. |
+| `resend(message)` | Sends an own message again under the same id, over every path. |
+| `confirmDelivered(ids)` | The recipient has them: stop offering. |
 | `announcePresence({relay})` | "I'm here". `relay: true` crosses multiple hops. |
 | `sendSos` / `cancelSos` | Distress signal with position. |
 | `broadcastLocation` / `sharePosition` | Position beacons. |
@@ -385,6 +444,7 @@ await mesh.broadcastLocation(latitude: 51.5, longitude: -0.12); // 3 hops
 | Member | What it does |
 |---|---|
 | `onMessage` | Messages for me or for everyone — **and my own sends** (filter by `senderId`). |
+| `onResent` | A message already reported came again: repeat your receipt. |
 | `onNodeChanged` | A user was discovered or updated. |
 | `onNeighborDiscovered` | A phone came into direct Bluetooth range. |
 | `onActiveTransportsChanged` | Radio became usable / unusable. |
@@ -397,7 +457,8 @@ await mesh.broadcastLocation(latitude: 51.5, longitude: -0.12); // 3 hops
 | `meshPeers` | People heard in the last 90 s with `relayCount` (0 = direct) and `rssi`. |
 | `meshPeerCount`, `neighborCount` | Counts of the above / of phones in direct range. |
 | `knownNodes` | Every user ever heard, by id. |
-| `pendingCount` | Messages nobody has accepted yet. |
+| `pendingCount`, `isWaiting(id)` | Messages nobody has accepted yet. |
+| `topology()` | Every direct link in the mesh and what carries it. |
 | `activeTransports` | Transports currently up (empty = unreachable). |
 | `getMessages()`, `getNodes()` | Stored history (when `persistData` is on). |
 
@@ -412,7 +473,7 @@ await mesh.broadcastLocation(latitude: 51.5, longitude: -0.12); // 3 hops
 const MeshConfig(
   serviceName: 'mesh-net',           // ≤ 15 chars, lowercase + hyphens
   networkKey: null,                  // 32 bytes → sealed network
-  transports: {TransportType.ble},   // add TransportType.nearby to opt in
+  transports: {TransportType.ble},   // add .nearby (Wi-Fi, same platform) or .lan (same network)
   maxHops: 10,                       // how far THIS phone relays (1–32)
   messageTtl: Duration(hours: 6),    // how long a text waits to be delivered
   commandTtl: Duration(minutes: 10), // same for commands
@@ -446,10 +507,15 @@ and retries every 120 s.
    and user id). Phones scan for the UUID and ignore other networks.
 2. **Delivery.** A message is written to each phone in range over a GATT
    link, in MTU-sized chunks.
-3. **Relay.** Each receiver drops duplicates (by message id), shows the
+3. **Best path.** A direct message goes to the next phone on the cheapest
+   route: Dijkstra's algorithm over `topology()`, where a Wi-Fi link costs 1
+   and a Bluetooth link 3. Each relay calculates again from where it stands.
+   With no known path, or a next phone that cannot take it, the message is
+   relayed as below. Broadcasts and SOS always are.
+4. **Relay.** Each receiver drops duplicates (by message id), shows the
    message if it is for everyone or for itself, then passes it to its own
    neighbours — except those that already have it.
-4. **Store-and-forward.** A message stays queued until it expires and is
+5. **Store-and-forward.** A message stays queued until it expires and is
    offered once to every new phone that comes into range. Lifetimes travel
    as a *remaining duration*, so wrong clocks cannot stretch or cut them.
 

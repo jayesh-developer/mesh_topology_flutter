@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.jayeshdeveloper.mesh_topology_flutter_example"
+    namespace = "com.iknowa.tradeapp.dev"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 

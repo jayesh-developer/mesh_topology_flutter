@@ -295,6 +295,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                                   mine: mine,
                                   showSender: peerId == null,
                                   status: session.statusOf(message.id),
+                                  notDelivered: session.isNotDelivered(
+                                    message.id,
+                                  ),
+                                  onRetry: session.canRetry(message.id)
+                                      ? () => session.retryMessage(message.id)
+                                      : null,
                                 ),
                               ],
                             );

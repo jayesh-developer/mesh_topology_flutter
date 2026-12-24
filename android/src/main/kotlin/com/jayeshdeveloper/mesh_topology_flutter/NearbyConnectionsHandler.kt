@@ -114,7 +114,7 @@ class NearbyConnectionsHandler(private val context: Context, private val channel
             AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build(),
         ).addOnCompleteListener {
             advertising = it.isSuccessful
-            if (!it.isSuccessful) log("Advertising failed: ${it.exception?.message}")
+            if (!it.isSuccessful) fail("Could not become visible to other phones: ${it.exception?.message}")
             result.success(it.isSuccessful)
         }
     }
@@ -137,7 +137,7 @@ class NearbyConnectionsHandler(private val context: Context, private val channel
             DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build(),
         ).addOnCompleteListener {
             discovering = it.isSuccessful
-            if (!it.isSuccessful) log("Discovery failed: ${it.exception?.message}")
+            if (!it.isSuccessful) fail("Could not look for other phones: ${it.exception?.message}")
             result.success(it.isSuccessful)
         }
     }
@@ -158,7 +158,7 @@ class NearbyConnectionsHandler(private val context: Context, private val channel
         connecting[endpoint] = peer
         client.requestConnection(userId.toByteArray(), endpoint, lifecycle)
             .addOnFailureListener {
-                log("Connection request failed: ${it.message}")
+                fail("Could not connect: ${it.message}", visible[endpoint])
                 connecting.remove(endpoint)
                 retry(endpoint)
             }
@@ -186,12 +186,13 @@ class NearbyConnectionsHandler(private val context: Context, private val channel
                 log("Link open")
                 channel.invokeMethod("onPeerDiscovered", mapOf("id" to peer))
             } else {
+                fail("Could not connect", peer)
                 retry(endpoint)
             }
         }
 
         override fun onDisconnected(endpoint: String) {
-            connected.remove(endpoint)
+            fail("Link lost", connected.remove(endpoint))
             sends.filterValues { it.endpoint == endpoint }.keys.forEach { finish(it, false) }
             retry(endpoint)
         }
@@ -257,6 +258,12 @@ class NearbyConnectionsHandler(private val context: Context, private val channel
         discovering = false
         visible.clear()
         closeIfIdle()
+    }
+
+    /** Reported to Dart for the app's log screen. */
+    private fun fail(message: String, peer: String? = null) {
+        log(message)
+        channel.invokeMethod("onLog", mapOf("message" to message, "peer" to peer))
     }
 
     private fun log(message: String) {

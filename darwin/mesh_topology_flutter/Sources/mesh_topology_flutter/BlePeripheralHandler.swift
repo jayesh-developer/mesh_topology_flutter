@@ -152,6 +152,12 @@ final class BlePeripheralHandler: NSObject {
         )
     }
 
+    /// Reported to Dart for the app's log screen.
+    private func fail(_ message: String) {
+        log(message)
+        channel?.invokeMethod("onLog", arguments: ["message": message])
+    }
+
     private func log(_ message: String) {
         if logging { NSLog("[MeshBle] %@", message) }
     }
@@ -188,7 +194,7 @@ extension BlePeripheralHandler: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         guard peripheral === manager else { return }
         if let error = error {
-            log("Service failed: \(error.localizedDescription)")
+            fail("Bluetooth service failed: \(error.localizedDescription)")
             serving = false
             report()
             return
@@ -201,7 +207,7 @@ extension BlePeripheralHandler: CBPeripheralManagerDelegate {
         guard peripheral === manager else { return }
         advertising = error == nil
         if let error = error {
-            log("Advertising failed: \(error.localizedDescription)")
+            fail("Could not become visible over Bluetooth: \(error.localizedDescription)")
         } else {
             log("Advertising")
         }

@@ -22,7 +22,7 @@ class FakeAir {
 }
 
 /// A transport that delivers real encoded frames through [FakeAir].
-class FakeRadio implements MeshTransport {
+class FakeRadio implements MeshTransport, LinkReporting {
   FakeRadio(this.air, MeshConfig config, {DateTime Function()? clock})
       : codec = MeshCodec(config),
         tokens = PeerTokens(config.networkKey),
@@ -52,6 +52,9 @@ class FakeRadio implements MeshTransport {
   final _activity = StreamController<bool>.broadcast();
   int broadcasts = 0;
 
+  /// Claims every write succeeded while nothing arrives.
+  bool swallow = false;
+
   /// Frames this radio put on the air, as they travelled.
   final frames = <Uint8List>[];
 
@@ -61,6 +64,10 @@ class FakeRadio implements MeshTransport {
   /// When set, writes stall until it completes (a slow radio). The peers a
   /// write goes to are the ones known when it started.
   Completer<void>? gate;
+
+  @override
+  Future<Set<String>> linkedPeers() async =>
+      {for (final peer in air.neighbours(this)) tokens.of(peer.userId!)};
 
   @override
   TransportType get type => TransportType.ble;
@@ -90,7 +97,8 @@ class FakeRadio implements MeshTransport {
   }
 
   @override
-  Future<Set<String>> broadcast(MeshMessage message, {Set<String> delivered = const {}}) async {
+  Future<Set<String>> broadcast(MeshMessage message,
+      {Set<String> delivered = const {}, Set<String>? only}) async {
     broadcasts++;
     final peers = air.neighbours(this).toList();
     final g = gate;
@@ -99,6 +107,11 @@ class FakeRadio implements MeshTransport {
     for (final peer in peers) {
       final id = peer.userId;
       if (!peer.active || id == null || message.hasVisited(id) || delivered.contains(id)) continue;
+      if (only != null && !only.contains(id)) continue;
+      if (swallow) {
+        accepted.add(id); // taken by the radio, lost with the link
+        continue;
+      }
       final frame = codec.encode(message, now: clock());
       frames.add(frame);
       accepted.add(id);

@@ -1,4 +1,4 @@
-package com.jayeshdeveloper.mesh_topology_flutter_example
+package com.iknowa.tradeapp.dev
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -18,8 +18,8 @@ import android.os.IBinder
 class MeshForegroundService : Service() {
 
     companion object {
-        const val ACTION_START = "com.jayeshdeveloper.mesh_topology_flutter_example.START_MESH"
-        const val ACTION_STOP = "com.jayeshdeveloper.mesh_topology_flutter_example.STOP_MESH"
+        const val ACTION_START = "com.iknowa.tradeapp.dev.START_MESH"
+        const val ACTION_STOP = "com.iknowa.tradeapp.dev.STOP_MESH"
         private const val CHANNEL_ID = "mesh_chat_background"
         private const val NOTIFICATION_ID = 4101
 

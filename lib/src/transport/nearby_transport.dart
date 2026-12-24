@@ -17,7 +17,7 @@ import 'transport.dart';
 /// Only links devices of the same platform; opt in through
 /// [MeshConfig.transports]. Frames travel base64-encoded over the native
 /// string channel, so sealing and validation are the same as on BLE.
-class NearbyTransport implements MeshTransport {
+class NearbyTransport implements MeshTransport, LinkReporting {
   NearbyTransport(this._config, this._codec);
 
   static const _channel = MethodChannel('flutter_mesh_network/nearby');
@@ -81,7 +81,7 @@ class NearbyTransport implements MeshTransport {
             'connections': _config.nearbyConnections,
           }) !=
           true) {
-        MeshLogger.nearby('Nearby not available');
+        MeshLogger.error('Nearby', 'Not available on this device');
         return false;
       }
       _channel.setMethodCallHandler(_onNative);
@@ -107,7 +107,22 @@ class NearbyTransport implements MeshTransport {
   }
 
   @override
-  Future<Set<String>> broadcast(MeshMessage message, {Set<String> delivered = const {}}) async {
+  Future<Set<String>> linkedPeers() async {
+    if (!isActive) return const {};
+    try {
+      final peers = await _channel.invokeMethod<List<dynamic>>('getPeers');
+      return {
+        for (final peer in peers ?? const [])
+          if (peer case {'id': final String id}) id,
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  @override
+  Future<Set<String>> broadcast(MeshMessage message,
+      {Set<String> delivered = const {}, Set<String>? only}) async {
     if (!isActive) return const {};
     try {
       final peers = await _channel.invokeMethod<List<dynamic>>('getPeers');
@@ -119,9 +134,14 @@ class NearbyTransport implements MeshTransport {
         if (peer is! Map) continue;
         final id = peer['id'];
         if (id is! String || skip.contains(id)) continue;
+        if (only != null && !only.contains(id)) continue;
         final ok = await _channel.invokeMethod<bool>(
             'sendMessage', {'peerId': id, 'data': data});
-        if (ok == true) accepted.add(id);
+        if (ok == true) {
+          accepted.add(id);
+        } else {
+          MeshLogger.failure('Wi-Fi', 'Could not send a message', peer: id);
+        }
       }
       return accepted;
     } catch (e) {
@@ -192,6 +212,14 @@ class NearbyTransport implements MeshTransport {
           }
         } on FormatException {
           MeshLogger.nearby('Rejected a malformed message');
+        }
+      case 'onLog':
+        if (args case {'message': final String message}) {
+          final peer = args['peer'];
+          final log = args['event'] == true
+              ? MeshLogger.event
+              : MeshLogger.failure;
+          log('Wi-Fi', message, peer: peer is String ? peer : null);
         }
       case 'onAvailabilityChanged':
         if (args != true) {

@@ -9,9 +9,13 @@ import 'package:flutter_mesh_network_example/features/mesh_chat/data/chat_profil
 import 'package:flutter_test/flutter_test.dart';
 
 class _InMemoryBus {
+  /// Direct texts vanish while every write still succeeds.
+  bool loseTexts = false;
+
   final radios = <_SimTransport>[];
 
   void deliver(MeshMessage message, _SimTransport from) {
+    if (loseTexts && message.type == MessageType.text) return;
     for (final radio in radios) {
       if (identical(radio, from) || !radio.isActive) continue;
       radio.deliver(message);
@@ -220,4 +224,69 @@ void main() {
     expect(bob.statusOf(directMsg.id), MessageDeliveryStatus.read);
     expect(alice.conversationMessagesFor('bob-id').first.payload, 'Hey Alice');
   });
+
+  test('a lost direct message is sent again until it is confirmed', () async {
+    final bus = _InMemoryBus();
+    MeshChatSession person(String id, String name) => createSession(
+      bus: bus,
+      prefs: MemoryKeyValueBackend({
+        'mesh.chat.identity': id,
+        'mesh.chat.displayName': name,
+      }),
+    );
+    final alice = person('alice-id', 'Alice');
+    final bob = person('bob-id', 'Bob');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    expect(alice.meshPeerCount, 1);
+
+    bus.loseTexts = true;
+    final lost = await alice.sendText('Hello?', targetId: 'bob-id');
+    await Future<void>.delayed(const Duration(seconds: 3));
+    expect(bob.conversationMessagesFor('alice-id'), isEmpty);
+    bus.loseTexts = false;
+
+    // First repeat after 15 s; links are checked every 3 s.
+    await Future<void>.delayed(const Duration(seconds: 17));
+    expect(bob.conversationMessagesFor('alice-id'), hasLength(1));
+    expect(alice.statusOf(lost.id), MessageDeliveryStatus.delivered);
+    expect(alice.isNotDelivered(lost.id), isFalse);
+    expect(
+      alice.log.all.where((l) => l.message.startsWith('Sending again to Bob')),
+      hasLength(1),
+    );
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('a lost Nearby Chat message is sent again', () async {
+    final bus = _InMemoryBus();
+    MeshChatSession person(String id, String name) => createSession(
+      bus: bus,
+      prefs: MemoryKeyValueBackend({
+        'mesh.chat.identity': id,
+        'mesh.chat.displayName': name,
+      }),
+    );
+    final alice = person('alice-id', 'Alice');
+    final bob = person('bob-id', 'Bob');
+    addTearDown(alice.dispose);
+    addTearDown(bob.dispose);
+    // The link check that notices who is there runs every 3 s.
+    await Future<void>.delayed(const Duration(milliseconds: 3500));
+
+    bus.loseTexts = true;
+    final lost = await alice.sendText('Anyone?');
+    await Future<void>.delayed(const Duration(seconds: 3));
+    expect(bob.lastNearbyMessage, isNull);
+    bus.loseTexts = false;
+
+    await Future<void>.delayed(const Duration(seconds: 17));
+    expect(bob.lastNearbyMessage?.id, lost.id);
+    expect(bob.unreadCountFor(null), 1);
+    expect(alice.statusOf(lost.id), MessageDeliveryStatus.delivered);
+    expect(
+      alice.log.all.map((l) => l.message),
+      contains('Sending again to Nearby Chat (try 2)'),
+    );
+  }, timeout: const Timeout(Duration(seconds: 60)));
 }

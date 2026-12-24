@@ -1,4 +1,4 @@
-package com.jayeshdeveloper.mesh_topology_flutter_example
+package com.iknowa.tradeapp.dev
 
 import android.Manifest
 import android.annotation.SuppressLint

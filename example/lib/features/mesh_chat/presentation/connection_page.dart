@@ -6,8 +6,11 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../application/mesh_chat_session.dart';
 import '../application/wifi_link.dart';
+import 'logs_page.dart';
+import 'mesh_map_page.dart';
 import 'widgets/chat_avatar.dart';
 import 'widgets/connection_label.dart';
+import 'widgets/link_style.dart';
 
 /// Who is connected, what needs fixing, and the one-tap hotspot. Pops with a
 /// device id when the user picks a device to chat with.
@@ -52,7 +55,27 @@ class _ConnectionPageState extends State<ConnectionPage> {
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
               children: [
                 ConnectionStatusCard(session: widget.session),
-                const SizedBox(height: 20),
+                const SizedBox(height: 8),
+                _screen(
+                  Icons.hub_outlined,
+                  'Mesh map',
+                  'Which device is linked to which',
+                  () => MeshMapPage(session: widget.session),
+                ),
+                ListenableBuilder(
+                  listenable: widget.session.log,
+                  builder: (_, _) => _screen(
+                    Icons.receipt_long_outlined,
+                    'Logs',
+                    switch (widget.session.log.failures.length) {
+                      0 => 'No failures',
+                      1 => '1 failure',
+                      final n => '$n failures',
+                    },
+                    () => LogsPage(log: widget.session.log),
+                  ),
+                ),
+                const SizedBox(height: 12),
                 ..._devices(context),
                 const SizedBox(height: 20),
                 _HotspotSection(session: widget.session),
@@ -66,6 +89,22 @@ class _ConnectionPageState extends State<ConnectionPage> {
     ),
   );
 
+  Widget _screen(
+    IconData icon,
+    String title,
+    String subtitle,
+    Widget Function() page,
+  ) => ListTile(
+    contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+    leading: Icon(icon),
+    title: Text(title),
+    subtitle: Text(subtitle),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () => Navigator.of(
+      context,
+    ).push(MaterialPageRoute<void>(builder: (_) => page())),
+  );
+
   List<Widget> _devices(BuildContext context) {
     final peers = widget.session.meshPeers;
     if (peers.isEmpty) return const [];
@@ -76,13 +115,13 @@ class _ConnectionPageState extends State<ConnectionPage> {
           contentPadding: EdgeInsets.zero,
           leading: ChatAvatar(name: peer.node.name),
           title: Text(peer.node.name),
-          subtitle: Text(
-            connectionLabel(
-              peer.relayCount,
-              peer.rssi,
-              peer.node.connectionType,
-            ),
-          ),
+          subtitle: Text(switch (LinkKind.ofAll(
+            widget.session.linksTo(peer.node.id),
+          )) {
+            [] when peer.relayCount == 0 => 'In range, not linked right now',
+            [] => connectionLabel(peer.relayCount, peer.rssi, null),
+            final kinds => 'Direct · ${kinds.map((k) => k.label).join(' + ')}',
+          }),
           trailing: const Icon(Icons.chat_bubble_outline),
           onTap: () => Navigator.pop(context, peer.node.id),
         ),
@@ -111,6 +150,17 @@ class ConnectionStatusCard extends StatelessWidget {
   final MeshChatSession session;
   final VoidCallback? onTap;
 
+  /// "Linked to 3 over Wi-Fi, 2 over Bluetooth".
+  String? _linkSummary() {
+    final counts = [
+      for (final kind in LinkKind.values)
+        if (session.linkCount((t) => LinkKind.of(t) == kind) case final n
+            when n > 0)
+          '$n over ${kind.label}',
+    ];
+    return counts.isEmpty ? null : 'Linked to ${counts.join(', ')}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -126,7 +176,7 @@ class ConnectionStatusCard extends StatelessWidget {
             ? 'Needed to find devices around you'
             : 'Turn it on in Settings or Control Center',
       null when !connected => 'Open Mesh Chat on the other device',
-      null => null,
+      null => _linkSummary(),
     };
     return Material(
       color: problem == null

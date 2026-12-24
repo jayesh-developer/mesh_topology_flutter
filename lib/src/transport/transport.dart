@@ -25,6 +25,18 @@ class PeerSighting {
   final int? rssi;
 }
 
+/// A transport that can tell which peers it holds a link to right now, and
+/// send to chosen ones.
+abstract interface class LinkReporting {
+  /// Keys of the linked peers: BLE tokens or user ids.
+  Future<Set<String>> linkedPeers();
+
+  /// [MeshTransport.broadcast], limited to the peers in [only] when given
+  /// (as user ids and BLE tokens).
+  Future<Set<String>> broadcast(MeshMessage message,
+      {Set<String> delivered = const {}, Set<String>? only});
+}
+
 /// Contract that every transport layer implements.
 ///
 /// The router is transport-agnostic: it hands messages to [broadcast] and

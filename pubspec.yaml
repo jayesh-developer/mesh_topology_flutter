@@ -1,6 +1,6 @@
 name: mesh_topology_flutter
 description: "Offline mesh networking for Flutter: encrypted device-to-device messaging over Bluetooth LE, with store-and-forward flooding. No internet required."
-version: 1.0.1
+version: 1.2.0
 homepage: https://github.com/jayesh-developer/mesh_topology_flutter
 repository: https://github.com/jayesh-developer/mesh_topology_flutter
 issue_tracker: https://github.com/jayesh-developer/mesh_topology_flutter/issues

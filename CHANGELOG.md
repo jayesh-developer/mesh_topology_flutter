@@ -1,4 +1,4 @@
-## Unreleased
+## 1.2.0
 
 - **Wi-Fi transport** (`TransportType.lan`, opt-in): phones on the same
   Wi-Fi network or hotspot chat directly, between Android and iOS, without
@@ -16,6 +16,24 @@
   reach the others. Incoming links now count towards the radio's connection
   slots, and links take turns when there are more peers than slots.
 - A peer whose relayed copy came back is not sent the same message again.
+- `MeshNetwork.topology` lists every direct link in the mesh and what carries
+  it; relayed presence announcements now carry the sender's links.
+- `MeshLogger.entries` streams the log to the app, with native failures.
+- iOS: `TransportType.nearby` opens one session per peer, so more than eight
+  devices can link over Wi-Fi.
+- Direct messages take the best known path first (Dijkstra's algorithm over
+  `MeshNetwork.topology`, preferring Wi-Fi), and go to every peer when that
+  path fails. Broadcasts and urgent messages still flood. `shortestPath` is
+  exported.
+- `MeshNetwork.resend`, `onResent` and `confirmDelivered`: repeat a
+  message that was not confirmed, without duplicates.
+- A Bluetooth peer that does not answer no longer delays messages to linked
+  peers, and is retried less often. Wi-Fi is used before Bluetooth.
+- iOS: either device can start a `TransportType.nearby` link, so a pair links
+  even when only one of them sees the other.
+- `MeshNetwork.reconnect` restarts every link and keeps waiting messages.
+- Example: `quick_start/mesh_client.dart`, a small chat client with
+  confirmations and retries to copy into an app.
 
 ## 1.0.1
 
